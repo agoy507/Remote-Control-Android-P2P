@@ -3,6 +3,9 @@ package com.agoy507.mdremote.webrtc
 import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjection
+import android.os.Build
+import android.util.DisplayMetrics
+import android.view.WindowManager
 import com.agoy507.mdremote.crypto.E2eeCryptoEngine
 import com.agoy507.mdremote.model.ConnectionTelemetry
 import com.agoy507.mdremote.model.ControlPacketCodec
@@ -42,6 +45,7 @@ import org.webrtc.VideoTrack
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.SecretKey
+import kotlin.math.roundToInt
 
 class WebRtcRemoteManager(
     private val context: Context,
@@ -193,6 +197,48 @@ class WebRtcRemoteManager(
         startTelemetryLoop()
     }
 
+    private fun getRealDisplayDimensions(): Pair<Int, Int> {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        if (wm != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = wm.maximumWindowMetrics.bounds
+                if (bounds.width() > 0 && bounds.height() > 0) {
+                    return bounds.width() to bounds.height()
+                }
+            } else {
+                val dm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay?.getRealMetrics(dm)
+                if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                    return dm.widthPixels to dm.heightPixels
+                }
+            }
+        }
+        val dm = context.resources.displayMetrics
+        return dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
+    }
+
+    private fun calculateCaptureDimensions(preset: StreamQualityPreset): Pair<Int, Int> {
+        val (realW, realH) = getRealDisplayDimensions()
+        val isPortrait = realH >= realW
+        val realShort = if (isPortrait) realW else realH
+        val realLong = if (isPortrait) realH else realW
+
+        val targetShort = minOf(preset.maxWidth, preset.maxHeight)
+        val shortSide = minOf(targetShort, realShort).coerceAtLeast(16)
+        val longSide = ((shortSide.toDouble() * realLong) / realShort).roundToInt().coerceAtLeast(16)
+
+        // WebRTC H.264 / VP8 hardware encoders require even dimensions
+        val capShort = (shortSide / 2) * 2
+        val capLong = (longSide / 2) * 2
+
+        return if (isPortrait) {
+            capShort to capLong
+        } else {
+            capLong to capShort
+        }
+    }
+
     private fun setupHostScreenCapture(
         pcFactory: PeerConnectionFactory,
         pc: PeerConnection,
@@ -213,8 +259,9 @@ class WebRtcRemoteManager(
         val source = pcFactory.createVideoSource(true)
         videoSource = source
         capturer.initialize(helper, context.applicationContext, source.capturerObserver)
+        val (capW, capH) = calculateCaptureDimensions(preset)
         runCatching {
-            capturer.startCapture(preset.maxWidth, preset.maxHeight, preset.fps)
+            capturer.startCapture(capW, capH, preset.fps)
         }.onFailure { err ->
             callbacks?.onError("Gagal memulai tangkapan layar: ${err.message}")
             return
@@ -229,8 +276,9 @@ class WebRtcRemoteManager(
 
     fun updateQualityPreset(preset: StreamQualityPreset) {
         if (!isControllerRole) {
+            val (capW, capH) = calculateCaptureDimensions(preset)
             runCatching {
-                videoCapturer?.changeCaptureFormat(preset.maxWidth, preset.maxHeight, preset.fps)
+                videoCapturer?.changeCaptureFormat(capW, capH, preset.fps)
             }
             applyBitrateLimit(preset)
         } else {

@@ -9,6 +9,8 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.TextUtils
+import android.util.DisplayMetrics
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.agoy507.mdremote.model.RemoteSystemAction
@@ -95,7 +97,10 @@ class RemoteAccessibilityService : AccessibilityService() {
         val (w, h) = displayDimensions()
         val x = (xNorm.coerceIn(0f, 1f) * w).coerceIn(1f, (w - 1).toFloat())
         val y = (yNorm.coerceIn(0f, 1f) * h).coerceIn(1f, (h - 1).toFloat())
-        val path = Path().apply { moveTo(x, y) }
+        val path = Path().apply {
+            moveTo(x, y)
+            lineTo(x, y)
+        }
         val duration = if (isLongPress) 600L else 45L
         val stroke = GestureDescription.StrokeDescription(path, 0L, duration)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
@@ -178,7 +183,23 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     private fun displayDimensions(): Pair<Int, Int> {
-        val metrics = resources.displayMetrics
-        return metrics.widthPixels.coerceAtLeast(1) to metrics.heightPixels.coerceAtLeast(1)
+        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        if (wm != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = wm.maximumWindowMetrics.bounds
+                if (bounds.width() > 0 && bounds.height() > 0) {
+                    return bounds.width() to bounds.height()
+                }
+            } else {
+                val dm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay?.getRealMetrics(dm)
+                if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                    return dm.widthPixels to dm.heightPixels
+                }
+            }
+        }
+        val dm = resources.displayMetrics
+        return dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
     }
 }
