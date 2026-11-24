@@ -77,6 +77,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeJoin
@@ -171,7 +172,9 @@ fun KanvasRemoteScreen(
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     var cursorNorm by remember { mutableStateOf(Offset(0.5f, 0.5f)) }
     var isDragLocked by remember { mutableStateOf(false) }
-    var lastTouchScreenPos by remember { mutableStateOf<Offset?>(null) }
+    var lastTouchNorm by remember { mutableStateOf<Offset?>(null) }
+    var lastTouchTick by remember { mutableIntStateOf(0) }
+    var sawPortraitFrame by remember(targetId) { mutableStateOf(false) }
 
     var showFingerprintDialog by remember { mutableStateOf(false) }
     var showTextDialog by remember { mutableStateOf(false) }
@@ -187,9 +190,16 @@ fun KanvasRemoteScreen(
     val effectiveBottomInsetPx = imeBottomPx + extensionBarHeightPx
     val edgeMarginPx = with(density) { 40.dp.toPx() }
     val topSafeInsetPx = statusBarTopPx + with(density) { 64.dp.toPx() }
-    val alignVideoTop = viewportSize.height > viewportSize.width &&
-        !RemoteViewportMath.isPortraitFrame(frameWidth, frameHeight)
+    val isPortraitRemote = RemoteViewportMath.isPortraitFrame(frameWidth, frameHeight)
+    val alignVideoTop = viewportSize.height > viewportSize.width && !isPortraitRemote
     val videoTopAnchorPx = if (alignVideoTop) statusBarTopPx + with(density) { 48.dp.toPx() } else 0f
+
+    LaunchedEffect(lastTouchTick) {
+        if (lastTouchTick > 0) {
+            delay(450L)
+            lastTouchNorm = null
+        }
+    }
 
     var sawImeActuallyOpen by remember { mutableStateOf(false) }
     LaunchedEffect(imeBottomPx, keyboardVisible) {
@@ -206,16 +216,21 @@ fun KanvasRemoteScreen(
 
     // Auto-detect control mode from target frame orientation unless manually overridden
     LaunchedEffect(frameWidth, frameHeight, userOverrodeInputMode) {
-        if (!userOverrodeInputMode && frameWidth > 0 && frameHeight > 0) {
-            val autoMode = if (RemoteViewportMath.isPortraitFrame(frameWidth, frameHeight)) {
-                RemoteInputMode.TOUCHSCREEN
-            } else {
-                RemoteInputMode.TOUCHPAD
+        if (frameWidth > 0 && frameHeight > 0) {
+            if (RemoteViewportMath.isPortraitFrame(frameWidth, frameHeight)) {
+                sawPortraitFrame = true
             }
-            if (autoMode == RemoteInputMode.TOUCHSCREEN) {
-                isDragLocked = false
+            if (!userOverrodeInputMode) {
+                val autoMode = if (sawPortraitFrame || RemoteViewportMath.isPortraitFrame(frameWidth, frameHeight)) {
+                    RemoteInputMode.TOUCHSCREEN
+                } else {
+                    RemoteInputMode.TOUCHPAD
+                }
+                if (autoMode == RemoteInputMode.TOUCHSCREEN) {
+                    isDragLocked = false
+                }
+                inputMode = autoMode
             }
-            inputMode = autoMode
         }
     }
 
@@ -377,11 +392,23 @@ fun KanvasRemoteScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .then(
+                    if (isPortraitRemote) {
+                        Modifier
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                    } else {
+                        Modifier
+                    },
+                )
                 .clipToBounds()
                 .onSizeChanged { viewportSize = it }
                 .pointerInput(Unit) {
                     var lastTapUpTimeMs = 0L
                     var lastMoveSentTimeMs = 0L
+                    val touchEdgeTolerancePx = 8.dp.toPx()
+                    val swipeMinDistancePx = 14.dp.toPx()
+                    val tapSettleRadiusPx = 6.dp.toPx()
 
                     awaitEachGesture {
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
@@ -408,6 +435,11 @@ fun KanvasRemoteScreen(
 
                         val downPos = firstDown.position
                         val downTimeMs = System.currentTimeMillis()
+                        val startedInsideVideo = RemoteViewportMath.isInsideVideoRect(
+                            screenPos = downPos,
+                            rect = rectAtDown,
+                            tolerancePx = touchEdgeTolerancePx,
+                        )
                         val isDoubleTapCandidate = (latestInputMode == RemoteInputMode.TOUCHPAD) &&
                             (downTimeMs - lastTapUpTimeMs <= 300L)
 
@@ -427,12 +459,13 @@ fun KanvasRemoteScreen(
                         val startNormTouchscreen = RemoteViewportMath.screenToNorm(downPos, rectAtDown)
 
                         var longPressJob: Job? = null
-                        if (latestInputMode == RemoteInputMode.TOUCHSCREEN) {
+                        if (latestInputMode == RemoteInputMode.TOUCHSCREEN && startedInsideVideo) {
                             longPressJob = gestureScope.launch {
                                 delay(500L)
                                 if (!movedPastSlop && peakPointerCount == 1 && !longPressSent) {
                                     longPressSent = true
-                                    lastTouchScreenPos = downPos
+                                    lastTouchNorm = startNormTouchscreen
+                                    lastTouchTick++
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     latestOnTap(startNormTouchscreen.x, startNormTouchscreen.y, true)
                                 }
@@ -474,15 +507,7 @@ fun KanvasRemoteScreen(
                                             )
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             lastTapUpTimeMs = System.currentTimeMillis()
-                                        } else {
-                                            lastTouchScreenPos = downPos
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            latestOnTap(startNormTouchscreen.x, startNormTouchscreen.y, false)
-                                        }
-                                    } else if (movedPastSlop) {
-                                        if (latestInputMode == RemoteInputMode.TOUCHPAD) {
-                                            latestOnMouseMove(cursorNorm.x, cursorNorm.y)
-                                        } else {
+                                        } else if (startedInsideVideo) {
                                             val curVw = latestViewportSize.width.toFloat().coerceAtLeast(1f)
                                             val curVh = latestViewportSize.height.toFloat().coerceAtLeast(1f)
                                             val (curBw, curBh) = RemoteViewportMath.computeBaseSize(
@@ -501,11 +526,50 @@ fun KanvasRemoteScreen(
                                                 alignTop = latestAlignVideoTop,
                                                 topAnchorPx = latestVideoTopAnchor,
                                             )
+                                            val tapPos = if ((lastSinglePos - downPos).getDistance() <= tapSettleRadiusPx) {
+                                                downPos
+                                            } else {
+                                                Offset(
+                                                    (downPos.x + lastSinglePos.x) / 2f,
+                                                    (downPos.y + lastSinglePos.y) / 2f,
+                                                )
+                                            }
+                                            val tapNorm = RemoteViewportMath.screenToNorm(tapPos, curRect)
+                                            lastTouchNorm = tapNorm
+                                            lastTouchTick++
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            latestOnTap(tapNorm.x, tapNorm.y, false)
+                                        }
+                                    } else if (movedPastSlop) {
+                                        if (latestInputMode == RemoteInputMode.TOUCHPAD) {
+                                            latestOnMouseMove(cursorNorm.x, cursorNorm.y)
+                                        } else if (startedInsideVideo) {
+                                            val curVw = latestViewportSize.width.toFloat().coerceAtLeast(1f)
+                                            val curVh = latestViewportSize.height.toFloat().coerceAtLeast(1f)
+                                            val (curBw, curBh) = RemoteViewportMath.computeBaseSize(
+                                                curVw,
+                                                curVh,
+                                                latestFrameWidth,
+                                                latestFrameHeight,
+                                            )
+                                            val curRect = RemoteViewportMath.computeVideoRect(
+                                                curVw,
+                                                curVh,
+                                                curBw,
+                                                curBh,
+                                                zoom,
+                                                panOffset,
+                                                alignTop = latestAlignVideoTop,
+                                                topAnchorPx = latestVideoTopAnchor,
+                                            )
+                                            val startNorm = RemoteViewportMath.screenToNorm(downPos, curRect)
                                             val endNorm = RemoteViewportMath.screenToNorm(lastSinglePos, curRect)
                                             val duration = (System.currentTimeMillis() - downTimeMs).coerceIn(80L, 1200L)
+                                            lastTouchNorm = endNorm
+                                            lastTouchTick++
                                             latestOnSwipe(
-                                                startNormTouchscreen.x,
-                                                startNormTouchscreen.y,
+                                                startNorm.x,
+                                                startNorm.y,
                                                 endNorm.x,
                                                 endNorm.y,
                                                 duration,
@@ -544,9 +608,18 @@ fun KanvasRemoteScreen(
                                                     alignTop = latestAlignVideoTop,
                                                     topAnchorPx = latestVideoTopAnchor,
                                                 )
-                                                val norm = RemoteViewportMath.screenToNorm(initialMultiCentroid, curRect)
-                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                latestOnTap(norm.x, norm.y, true)
+                                                if (RemoteViewportMath.isInsideVideoRect(
+                                                        initialMultiCentroid,
+                                                        curRect,
+                                                        touchEdgeTolerancePx,
+                                                    )
+                                                ) {
+                                                    val norm = RemoteViewportMath.screenToNorm(initialMultiCentroid, curRect)
+                                                    lastTouchNorm = norm
+                                                    lastTouchTick++
+                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    latestOnTap(norm.x, norm.y, true)
+                                                }
                                             }
                                         } else if (peakPointerCount >= 3 && latestInputMode == RemoteInputMode.TOUCHPAD) {
                                             latestOnMouseMove(cursorNorm.x, cursorNorm.y)
@@ -685,8 +758,13 @@ fun KanvasRemoteScreen(
                                 } else {
                                     val change = activeChanges[0]
                                     val pos = change.position
+                                    val dragThresholdPx = if (latestInputMode == RemoteInputMode.TOUCHSCREEN) {
+                                        max(viewConfiguration.touchSlop * 1.35f, swipeMinDistancePx)
+                                    } else {
+                                        viewConfiguration.touchSlop
+                                    }
 
-                                    if (!movedPastSlop && (pos - downPos).getDistance() > viewConfiguration.touchSlop) {
+                                    if (!movedPastSlop && (pos - downPos).getDistance() > dragThresholdPx) {
                                         movedPastSlop = true
                                         phase = CanvasGesturePhase.SINGLE_FINGER_TAP_OR_DRAG
                                         longPressJob?.cancel()
@@ -760,8 +838,26 @@ fun KanvasRemoteScreen(
                                                 lastMoveSentTimeMs = now
                                                 latestOnMouseMove(nextCursor.x, nextCursor.y)
                                             }
-                                        } else {
-                                            lastTouchScreenPos = pos
+                                        } else if (startedInsideVideo) {
+                                            val curVw = latestViewportSize.width.toFloat().coerceAtLeast(1f)
+                                            val curVh = latestViewportSize.height.toFloat().coerceAtLeast(1f)
+                                            val (curBw, curBh) = RemoteViewportMath.computeBaseSize(
+                                                curVw,
+                                                curVh,
+                                                latestFrameWidth,
+                                                latestFrameHeight,
+                                            )
+                                            val curRect = RemoteViewportMath.computeVideoRect(
+                                                curVw,
+                                                curVh,
+                                                curBw,
+                                                curBh,
+                                                zoom,
+                                                panOffset,
+                                                alignTop = latestAlignVideoTop,
+                                                topAnchorPx = latestVideoTopAnchor,
+                                            )
+                                            lastTouchNorm = RemoteViewportMath.screenToNorm(pos, curRect)
                                         }
                                     }
                                     change.consume()
@@ -817,17 +913,55 @@ fun KanvasRemoteScreen(
                         color = if (isDragLocked) ElectricCyan else Color.White,
                     )
                 } else {
-                    lastTouchScreenPos?.let { pt ->
+                    drawRect(
+                        color = Color.White.copy(alpha = 0.22f),
+                        topLeft = Offset(currentVideoRect.videoLeft, currentVideoRect.videoTop),
+                        size = Size(currentVideoRect.scaledWidth, currentVideoRect.scaledHeight),
+                        style = Stroke(width = 1.dp.toPx()),
+                    )
+                    lastTouchNorm?.let { norm ->
+                        val pt = RemoteViewportMath.normToScreen(norm, currentVideoRect)
+                        val outerRadius = 12.dp.toPx()
+                        val crossTick = 5.dp.toPx()
                         drawCircle(
-                            color = ElectricCyan.copy(alpha = 0.25f),
-                            radius = 24.dp.toPx(),
+                            color = ElectricCyan.copy(alpha = 0.22f),
+                            radius = outerRadius,
                             center = pt,
                         )
                         drawCircle(
                             color = ElectricCyan,
-                            radius = 14.dp.toPx(),
+                            radius = outerRadius,
                             center = pt,
-                            style = Stroke(width = 2.dp.toPx()),
+                            style = Stroke(width = 1.8.dp.toPx()),
+                        )
+                        drawLine(
+                            color = ElectricCyan,
+                            start = Offset(pt.x - outerRadius - crossTick, pt.y),
+                            end = Offset(pt.x - outerRadius + 2.dp.toPx(), pt.y),
+                            strokeWidth = 1.5.dp.toPx(),
+                        )
+                        drawLine(
+                            color = ElectricCyan,
+                            start = Offset(pt.x + outerRadius - 2.dp.toPx(), pt.y),
+                            end = Offset(pt.x + outerRadius + crossTick, pt.y),
+                            strokeWidth = 1.5.dp.toPx(),
+                        )
+                        drawLine(
+                            color = ElectricCyan,
+                            start = Offset(pt.x, pt.y - outerRadius - crossTick),
+                            end = Offset(pt.x, pt.y - outerRadius + 2.dp.toPx()),
+                            strokeWidth = 1.5.dp.toPx(),
+                        )
+                        drawLine(
+                            color = ElectricCyan,
+                            start = Offset(pt.x, pt.y + outerRadius - 2.dp.toPx()),
+                            end = Offset(pt.x, pt.y + outerRadius + crossTick),
+                            strokeWidth = 1.5.dp.toPx(),
+                        )
+                        drawCircle(
+                            color = ElectricCyan,
+                            radius = 2.5.dp.toPx(),
+                            center = pt,
                         )
                     }
                 }

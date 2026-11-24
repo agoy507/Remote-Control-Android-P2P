@@ -72,6 +72,7 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
     private var hostDisconnectGraceJob: Job? = null
     private var androidDragStart: Pair<Float, Float>? = null
     private var failedAuthAttempts = 0
+    @Volatile private var allowTouchControlCached: Boolean = true
 
     // Active Controller session state
     private var activeControllerSession: ActiveControllerSession? = null
@@ -120,6 +121,9 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
         }
         scope.launch {
             signaling.events.collect { event -> handleSignalingEvent(event) }
+        }
+        scope.launch {
+            preferences.allowTouchControlFlow.collect { allowTouchControlCached = it }
         }
         scope.launch {
             webRtc.telemetry.collect { tel ->
@@ -893,8 +897,7 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
             webRtc.updateQualityPreset(packet.preset)
             return
         }
-        val allowTouch = preferences.allowTouchControlFlow.first()
-        if (!allowTouch) return
+        if (!allowTouchControlCached) return
 
         when (packet) {
             is RemoteControlPacket.TouchTap -> {

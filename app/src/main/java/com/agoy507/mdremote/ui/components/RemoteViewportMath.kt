@@ -127,6 +127,16 @@ object RemoteViewportMath {
         return Offset(nx, ny)
     }
 
+    fun isInsideVideoRect(
+        screenPos: Offset,
+        rect: FittedVideoRect,
+        tolerancePx: Float = 0f,
+    ): Boolean {
+        val tol = tolerancePx.coerceAtLeast(0f)
+        return screenPos.x in (rect.videoLeft - tol)..(rect.videoLeft + rect.scaledWidth + tol) &&
+            screenPos.y in (rect.videoTop - tol)..(rect.videoTop + rect.scaledHeight + tol)
+    }
+
     fun normToScreen(normPos: Offset, rect: FittedVideoRect): Offset {
         val sx = rect.videoLeft + normPos.x.coerceIn(0f, 1f) * rect.scaledWidth
         val sy = rect.videoTop + normPos.y.coerceIn(0f, 1f) * rect.scaledHeight

@@ -2,16 +2,19 @@ package com.agoy507.mdremote.webrtc
 
 import android.content.Context
 import android.content.Intent
+import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjection
-import android.os.Build
-import android.util.DisplayMetrics
-import android.view.WindowManager
+import android.os.Handler
+import android.os.Looper
+import android.view.Display
 import com.agoy507.mdremote.crypto.E2eeCryptoEngine
 import com.agoy507.mdremote.model.ConnectionTelemetry
 import com.agoy507.mdremote.model.ControlPacketCodec
 import com.agoy507.mdremote.model.RemoteControlPacket
 import com.agoy507.mdremote.model.RemoteRouteType
 import com.agoy507.mdremote.model.StreamQualityPreset
+import com.agoy507.mdremote.service.AccessibilityBridge
+import com.agoy507.mdremote.service.HostDisplayHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -45,7 +48,6 @@ import org.webrtc.VideoTrack
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.SecretKey
-import kotlin.math.roundToInt
 
 class WebRtcRemoteManager(
     private val context: Context,
@@ -82,6 +84,11 @@ class WebRtcRemoteManager(
 
     private val outgoingSeq = AtomicLong(1L)
     private val expectedIncomingSeq = AtomicLong(1L)
+
+    private var currentHostPreset: StreamQualityPreset = StreamQualityPreset.SHARP_HD
+    @Volatile private var activeCaptureWidth: Int = 0
+    @Volatile private var activeCaptureHeight: Int = 0
+    private var displayListener: DisplayManager.DisplayListener? = null
 
     private val _telemetry = MutableStateFlow(ConnectionTelemetry())
     val telemetry: StateFlow<ConnectionTelemetry> = _telemetry.asStateFlow()
@@ -197,46 +204,12 @@ class WebRtcRemoteManager(
         startTelemetryLoop()
     }
 
-    private fun getRealDisplayDimensions(): Pair<Int, Int> {
-        val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-        if (wm != null) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val bounds = wm.maximumWindowMetrics.bounds
-                if (bounds.width() > 0 && bounds.height() > 0) {
-                    return bounds.width() to bounds.height()
-                }
-            } else {
-                val dm = DisplayMetrics()
-                @Suppress("DEPRECATION")
-                wm.defaultDisplay?.getRealMetrics(dm)
-                if (dm.widthPixels > 0 && dm.heightPixels > 0) {
-                    return dm.widthPixels to dm.heightPixels
-                }
-            }
-        }
-        val dm = context.resources.displayMetrics
-        return dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
-    }
+    private fun getRealDisplayDimensions(): Pair<Int, Int> =
+        HostDisplayHelper.getRealDisplayDimensions(context)
 
     private fun calculateCaptureDimensions(preset: StreamQualityPreset): Pair<Int, Int> {
         val (realW, realH) = getRealDisplayDimensions()
-        val isPortrait = realH >= realW
-        val realShort = if (isPortrait) realW else realH
-        val realLong = if (isPortrait) realH else realW
-
-        val targetShort = minOf(preset.maxWidth, preset.maxHeight)
-        val shortSide = minOf(targetShort, realShort).coerceAtLeast(16)
-        val longSide = ((shortSide.toDouble() * realLong) / realShort).roundToInt().coerceAtLeast(16)
-
-        // WebRTC H.264 / VP8 hardware encoders require even dimensions
-        val capShort = (shortSide / 2) * 2
-        val capLong = (longSide / 2) * 2
-
-        return if (isPortrait) {
-            capShort to capLong
-        } else {
-            capLong to capShort
-        }
+        return HostDisplayHelper.computeCaptureDimensionsForPreset(realW, realH, preset)
     }
 
     private fun setupHostScreenCapture(
@@ -245,11 +218,16 @@ class WebRtcRemoteManager(
         projectionIntent: Intent,
         preset: StreamQualityPreset,
     ) {
+        currentHostPreset = preset
         val capturer = ScreenCapturerAndroid(
             projectionIntent,
             object : MediaProjection.Callback() {
                 override fun onStop() {
                     callbacks?.onScreenCaptureStopped()
+                }
+
+                override fun onCapturedContentResize(width: Int, height: Int) {
+                    syncCaptureDimensionsForDisplayChange()
                 }
             },
         )
@@ -266,6 +244,10 @@ class WebRtcRemoteManager(
             callbacks?.onError("Gagal memulai tangkapan layar: ${err.message}")
             return
         }
+        activeCaptureWidth = capW
+        activeCaptureHeight = capH
+        AccessibilityBridge.updateCaptureDimensions(capW, capH)
+        registerHostDisplayListener()
 
         val track = pcFactory.createVideoTrack("KENDALI_SCREEN_V0", source)
         track.setEnabled(true)
@@ -274,9 +256,49 @@ class WebRtcRemoteManager(
         applyBitrateLimit(preset)
     }
 
+    private fun registerHostDisplayListener() {
+        unregisterHostDisplayListener()
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == Display.DEFAULT_DISPLAY) {
+                    syncCaptureDimensionsForDisplayChange()
+                }
+            }
+        }
+        displayListener = listener
+        dm.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+    }
+
+    private fun unregisterHostDisplayListener() {
+        val listener = displayListener ?: return
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        runCatching { dm?.unregisterDisplayListener(listener) }
+        displayListener = null
+    }
+
+    private fun syncCaptureDimensionsForDisplayChange() {
+        if (isControllerRole || videoCapturer == null) return
+        val (newW, newH) = calculateCaptureDimensions(currentHostPreset)
+        if (newW != activeCaptureWidth || newH != activeCaptureHeight) {
+            activeCaptureWidth = newW
+            activeCaptureHeight = newH
+            AccessibilityBridge.updateCaptureDimensions(newW, newH)
+            runCatching {
+                videoCapturer?.changeCaptureFormat(newW, newH, currentHostPreset.fps)
+            }
+        }
+    }
+
     fun updateQualityPreset(preset: StreamQualityPreset) {
         if (!isControllerRole) {
+            currentHostPreset = preset
             val (capW, capH) = calculateCaptureDimensions(preset)
+            activeCaptureWidth = capW
+            activeCaptureHeight = capH
+            AccessibilityBridge.updateCaptureDimensions(capW, capH)
             runCatching {
                 videoCapturer?.changeCaptureFormat(capW, capH, preset.fps)
             }
@@ -492,6 +514,11 @@ class WebRtcRemoteManager(
     }
 
     fun stopSession() {
+        unregisterHostDisplayListener()
+        activeCaptureWidth = 0
+        activeCaptureHeight = 0
+        AccessibilityBridge.updateCaptureDimensions(0, 0)
+
         statsJob?.cancel()
         statsJob = null
 

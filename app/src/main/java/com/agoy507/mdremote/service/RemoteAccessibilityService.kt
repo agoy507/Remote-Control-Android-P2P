@@ -7,10 +7,10 @@ import android.content.Context
 import android.graphics.Path
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.text.TextUtils
-import android.util.DisplayMetrics
-import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.agoy507.mdremote.model.RemoteSystemAction
@@ -20,6 +20,11 @@ import kotlinx.coroutines.flow.asStateFlow
 
 object AccessibilityBridge {
     private var activeService: RemoteAccessibilityService? = null
+
+    @Volatile var captureWidth: Int = 0
+        private set
+    @Volatile var captureHeight: Int = 0
+        private set
 
     private val _isConnected = MutableStateFlow(false)
     val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
@@ -34,6 +39,11 @@ object AccessibilityBridge {
             activeService = null
             _isConnected.value = false
         }
+    }
+
+    fun updateCaptureDimensions(width: Int, height: Int) {
+        captureWidth = width.coerceAtLeast(0)
+        captureHeight = height.coerceAtLeast(0)
     }
 
     fun isAccessibilityEnabledInSettings(context: Context): Boolean {
@@ -75,6 +85,17 @@ object AccessibilityBridge {
 
 class RemoteAccessibilityService : AccessibilityService() {
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val pendingGestures = ArrayDeque<GestureDescription>()
+    private var isDispatchingGesture = false
+
+    private val gestureWatchdogRunnable = Runnable {
+        if (isDispatchingGesture) {
+            isDispatchingGesture = false
+            drainGestureQueueOnMain()
+        }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         AccessibilityBridge.attach(this)
@@ -89,22 +110,30 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        pendingGestures.clear()
+        isDispatchingGesture = false
         AccessibilityBridge.detach(this)
         super.onDestroy()
     }
 
     fun performNormalizedTap(xNorm: Float, yNorm: Float, isLongPress: Boolean): Boolean {
-        val (w, h) = displayDimensions()
-        val x = (xNorm.coerceIn(0f, 1f) * w).coerceIn(1f, (w - 1).toFloat())
-        val y = (yNorm.coerceIn(0f, 1f) * h).coerceIn(1f, (h - 1).toFloat())
+        val (w, h) = HostDisplayHelper.getRealDisplayDimensions(this)
+        val (x, y) = HostDisplayHelper.mapNormalizedToDisplayPixel(
+            xNorm = xNorm,
+            yNorm = yNorm,
+            realWidth = w,
+            realHeight = h,
+            captureWidth = AccessibilityBridge.captureWidth,
+            captureHeight = AccessibilityBridge.captureHeight,
+        )
         val path = Path().apply {
             moveTo(x, y)
-            lineTo(x, y)
         }
-        val duration = if (isLongPress) 600L else 45L
+        val duration = if (isLongPress) 600L else 35L
         val stroke = GestureDescription.StrokeDescription(path, 0L, duration)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return dispatchGesture(gesture, null, null)
+        return enqueueGesture(gesture)
     }
 
     fun performNormalizedSwipe(
@@ -114,11 +143,25 @@ class RemoteAccessibilityService : AccessibilityService() {
         endYNorm: Float,
         durationMs: Long,
     ): Boolean {
-        val (w, h) = displayDimensions()
-        val sx = (startXNorm.coerceIn(0f, 1f) * w).coerceIn(1f, (w - 1).toFloat())
-        val sy = (startYNorm.coerceIn(0f, 1f) * h).coerceIn(1f, (h - 1).toFloat())
-        val ex = (endXNorm.coerceIn(0f, 1f) * w).coerceIn(1f, (w - 1).toFloat())
-        val ey = (endYNorm.coerceIn(0f, 1f) * h).coerceIn(1f, (h - 1).toFloat())
+        val (w, h) = HostDisplayHelper.getRealDisplayDimensions(this)
+        val capW = AccessibilityBridge.captureWidth
+        val capH = AccessibilityBridge.captureHeight
+        val (sx, sy) = HostDisplayHelper.mapNormalizedToDisplayPixel(
+            xNorm = startXNorm,
+            yNorm = startYNorm,
+            realWidth = w,
+            realHeight = h,
+            captureWidth = capW,
+            captureHeight = capH,
+        )
+        val (ex, ey) = HostDisplayHelper.mapNormalizedToDisplayPixel(
+            xNorm = endXNorm,
+            yNorm = endYNorm,
+            realWidth = w,
+            realHeight = h,
+            captureWidth = capW,
+            captureHeight = capH,
+        )
         val path = Path().apply {
             moveTo(sx, sy)
             lineTo(ex, ey)
@@ -126,7 +169,59 @@ class RemoteAccessibilityService : AccessibilityService() {
         val clampedDuration = durationMs.coerceIn(50L, 2000L)
         val stroke = GestureDescription.StrokeDescription(path, 0L, clampedDuration)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return dispatchGesture(gesture, null, null)
+        return enqueueGesture(gesture)
+    }
+
+    private fun enqueueGesture(gesture: GestureDescription): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            enqueueGestureOnMain(gesture)
+        } else {
+            mainHandler.post { enqueueGestureOnMain(gesture) }
+        }
+        return true
+    }
+
+    private fun enqueueGestureOnMain(gesture: GestureDescription) {
+        if (pendingGestures.size >= MAX_PENDING_GESTURES) {
+            pendingGestures.removeFirst()
+        }
+        pendingGestures.addLast(gesture)
+        if (!isDispatchingGesture) {
+            drainGestureQueueOnMain()
+        }
+    }
+
+    private fun drainGestureQueueOnMain() {
+        if (isDispatchingGesture) return
+        val next = pendingGestures.removeFirstOrNull() ?: return
+        isDispatchingGesture = true
+        mainHandler.removeCallbacks(gestureWatchdogRunnable)
+        mainHandler.postDelayed(gestureWatchdogRunnable, GESTURE_WATCHDOG_MS)
+
+        val accepted = dispatchGesture(
+            next,
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    onGestureFinishedOnMain()
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    onGestureFinishedOnMain()
+                }
+            },
+            mainHandler,
+        )
+        if (!accepted) {
+            mainHandler.removeCallbacks(gestureWatchdogRunnable)
+            isDispatchingGesture = false
+            pendingGestures.clear()
+        }
+    }
+
+    private fun onGestureFinishedOnMain() {
+        mainHandler.removeCallbacks(gestureWatchdogRunnable)
+        isDispatchingGesture = false
+        drainGestureQueueOnMain()
     }
 
     fun performRemoteSystemAction(action: RemoteSystemAction): Boolean {
@@ -182,24 +277,8 @@ class RemoteAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun displayDimensions(): Pair<Int, Int> {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-        if (wm != null) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val bounds = wm.maximumWindowMetrics.bounds
-                if (bounds.width() > 0 && bounds.height() > 0) {
-                    return bounds.width() to bounds.height()
-                }
-            } else {
-                val dm = DisplayMetrics()
-                @Suppress("DEPRECATION")
-                wm.defaultDisplay?.getRealMetrics(dm)
-                if (dm.widthPixels > 0 && dm.heightPixels > 0) {
-                    return dm.widthPixels to dm.heightPixels
-                }
-            }
-        }
-        val dm = resources.displayMetrics
-        return dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
+    companion object {
+        private const val MAX_PENDING_GESTURES = 8
+        private const val GESTURE_WATCHDOG_MS = 1500L
     }
 }

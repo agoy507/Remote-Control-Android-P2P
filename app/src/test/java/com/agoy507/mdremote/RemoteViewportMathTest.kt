@@ -3,6 +3,7 @@ package com.agoy507.mdremote
 import androidx.compose.ui.geometry.Offset
 import com.agoy507.mdremote.ui.components.RemoteViewportMath
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -245,5 +246,19 @@ class RemoteViewportMathTest {
             topAnchorPx = topAnchor,
         )
         assertEquals(0f, clamped.y, 0.01f)
+    }
+
+    @Test
+    fun `isInsideVideoRect rejects letterbox touches outside tolerance and accepts edge touches within tolerance`() {
+        val viewportW = 1080f
+        val viewportH = 2280f
+        val (baseW, baseH) = RemoteViewportMath.computeBaseSize(viewportW, viewportH, 1080, 1920)
+        val rect = RemoteViewportMath.computeVideoRect(viewportW, viewportH, baseW, baseH, zoom = 1f, pan = Offset.Zero)
+        // baseH = 1920, top letterbox = 180, bottom = 2100
+
+        assertTrue(RemoteViewportMath.isInsideVideoRect(Offset(540f, 1140f), rect, tolerancePx = 12f))
+        assertTrue(RemoteViewportMath.isInsideVideoRect(Offset(540f, 172f), rect, tolerancePx = 12f))
+        assertFalse(RemoteViewportMath.isInsideVideoRect(Offset(540f, 120f), rect, tolerancePx = 12f))
+        assertFalse(RemoteViewportMath.isInsideVideoRect(Offset(540f, 2200f), rect, tolerancePx = 12f))
     }
 }
