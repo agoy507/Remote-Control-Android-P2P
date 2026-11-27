@@ -14,6 +14,7 @@ import com.agoy507.mdremote.model.ControllerSessionState
 import com.agoy507.mdremote.model.HostStatus
 import com.agoy507.mdremote.model.IncomingConnectionRequest
 import com.agoy507.mdremote.model.RemoteControlPacket
+import com.agoy507.mdremote.model.RemoteCursorSprite
 import com.agoy507.mdremote.model.RemoteMouseAction
 import com.agoy507.mdremote.model.RemoteMouseButton
 import com.agoy507.mdremote.model.RemoteSystemAction
@@ -26,6 +27,7 @@ import com.agoy507.mdremote.model.formatDeviceId
 import com.agoy507.mdremote.model.normalizeDeviceId
 import com.agoy507.mdremote.network.SignalingClient
 import com.agoy507.mdremote.network.SignalingEvent
+import com.agoy507.mdremote.platform.HostPlatformBridge
 import com.agoy507.mdremote.webrtc.WebRtcRemoteManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +40,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.webrtc.IceCandidate
 import org.webrtc.PeerConnection
@@ -65,6 +68,9 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
     private val _controllerState = MutableStateFlow<ControllerSessionState>(ControllerSessionState.Idle)
     val controllerState: StateFlow<ControllerSessionState> = _controllerState.asStateFlow()
 
+    private val _cursorSprite = MutableStateFlow<RemoteCursorSprite?>(null)
+    val cursorSprite: StateFlow<RemoteCursorSprite?> = _cursorSprite.asStateFlow()
+
     // Active Host projection & session state
     private var projectionIntent: Intent? = null
     private var pendingHostHandshake: PendingHostSession? = null
@@ -77,7 +83,11 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
     // Active Controller session state
     private var activeControllerSession: ActiveControllerSession? = null
     private var pingLoopJob: Job? = null
+    private var cursorModeSyncJob: Job? = null
+    @Volatile private var desiredHideCursorInVideo: Boolean = false
     private var controllerDisconnectGraceJob: Job? = null
+    private val controllerSigSendLock = Any()
+    private val hostSigSendLock = Any()
 
     private data class PendingHostSession(
         val sessionId: String,
@@ -98,6 +108,8 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
         val safetyFingerprint: String,
         val outgoingSigSeq: AtomicLong = AtomicLong(1L),
         val expectedSigSeq: Long = 1L,
+        var webRtcReady: Boolean = false,
+        val earlyIceCandidates: MutableList<IceCandidate> = mutableListOf(),
     )
 
     private data class ActiveControllerSession(
@@ -120,7 +132,10 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
             signaling.connect(config, identity.deviceId, identity.deviceAlias)
         }
         scope.launch {
-            signaling.events.collect { event -> handleSignalingEvent(event) }
+            signaling.events.collect { event ->
+                runCatching { handleSignalingEvent(event) }
+                    .onFailure { Log.e("MDRemote-Coord", "Gagal memproses event signaling: $event", it) }
+            }
         }
         scope.launch {
             preferences.allowTouchControlFlow.collect { allowTouchControlCached = it }
@@ -142,20 +157,22 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
             }
         }
         registerNetworkCallback()
-        scope.launch {
-            RemoteStandbyService.start(appContext)
-        }
-        scope.launch {
-            signaling.status.collect { status ->
-                val identity = preferences.identityFlow.first()
-                val idFormatted = formatDeviceId(identity.deviceId)
-                val text = when (status) {
-                    is SignalingStatus.Registered -> "Terhubung • ID: $idFormatted"
-                    is SignalingStatus.Connecting -> "Menghubungkan ke signaling…"
-                    is SignalingStatus.Error -> "Terputus • Menghubungkan ulang…"
-                    is SignalingStatus.Disconnected -> "Standby • Offline"
+        if (!HostPlatformBridge.IS_CONTROLLER_ONLY) {
+            scope.launch {
+                HostPlatformBridge.startStandbyService(appContext)
+            }
+            scope.launch {
+                signaling.status.collect { status ->
+                    val identity = preferences.identityFlow.first()
+                    val idFormatted = formatDeviceId(identity.deviceId)
+                    val text = when (status) {
+                        is SignalingStatus.Registered -> "Terhubung • ID: $idFormatted"
+                        is SignalingStatus.Connecting -> "Menghubungkan ke signaling…"
+                        is SignalingStatus.Error -> "Terputus • Menghubungkan ulang…"
+                        is SignalingStatus.Disconnected -> "Standby • Offline"
+                    }
+                    HostPlatformBridge.updateStandbyStatus(appContext, text)
                 }
-                RemoteStandbyService.updateStatus(appContext, text)
             }
         }
     }
@@ -204,11 +221,16 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
     }
 
     fun startHostMode(mediaProjectionData: Intent) {
+        if (HostPlatformBridge.IS_CONTROLLER_ONLY) {
+            _hostStatus.value = HostStatus.Error("Mode Host tidak tersedia di versi Controller-only.")
+            return
+        }
         _hostStatus.value = HostStatus.Starting
-        RemoteHostService.start(appContext, mediaProjectionData)
+        HostPlatformBridge.startHostService(appContext, mediaProjectionData)
     }
 
     internal fun onHostServiceReady(mediaProjectionData: Intent) {
+        if (HostPlatformBridge.IS_CONTROLLER_ONLY) return
         projectionIntent = mediaProjectionData
         _hostStatus.value = HostStatus.WaitingForPeer()
         val currentStatus = signaling.status.value
@@ -230,7 +252,7 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
         projectionIntent = null
         webRtc.stopSession()
         _hostStatus.value = HostStatus.Idle
-        RemoteHostService.stop(appContext)
+        HostPlatformBridge.stopHostService(appContext)
     }
 
     fun approveIncomingConnection() {
@@ -282,9 +304,21 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
                 _controllerState.value = ControllerSessionState.Error("Tidak dapat menghubungkan ke ID perangkat sendiri.")
                 return@launch
             }
+            _controllerState.value = ControllerSessionState.ConnectingSignaling(targetId)
             if (signaling.status.value !is SignalingStatus.Registered) {
                 val cfg = preferences.serverConfigFlow.first()
                 signaling.connect(cfg, identity.deviceId, identity.deviceAlias)
+                val registered = withTimeoutOrNull(4_000L) {
+                    signaling.status.first { it is SignalingStatus.Registered }
+                }
+                if (registered == null) {
+                    _controllerState.value = ControllerSessionState.Error(
+                        "Belum terhubung ke server signaling. Periksa URL server di tab Server.",
+                    )
+                    return@launch
+                }
+            } else {
+                signaling.ensureFreshIceCredentials(timeoutMs = 2_500L)
             }
 
             val sessionId = UUID.randomUUID().toString()
@@ -296,7 +330,6 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
                 init = init,
                 rememberPassword = rememberPassword,
             )
-            _controllerState.value = ControllerSessionState.ConnectingSignaling(targetId)
 
             val sent = signaling.sendPayload(
                 JSONObject()
@@ -321,11 +354,15 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
         controllerDisconnectGraceJob = null
         pingLoopJob?.cancel()
         pingLoopJob = null
+        cursorModeSyncJob?.cancel()
+        cursorModeSyncJob = null
+        desiredHideCursorInVideo = false
         activeControllerSession?.let { active ->
             sendSessionEnd(active.targetId, active.sessionId, "Pengendali mengakhiri sesi.")
         }
         activeControllerSession = null
         webRtc.stopSession()
+        _cursorSprite.value = null
         _controllerState.value = ControllerSessionState.Idle
     }
 
@@ -339,6 +376,23 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
 
     fun sendMouseMove(xNorm: Float, yNorm: Float) {
         webRtc.sendControlPacket(RemoteControlPacket.MouseMove(xNorm, yNorm))
+    }
+
+    fun sendCursorMode(hideInVideo: Boolean) {
+        desiredHideCursorInVideo = hideInVideo
+        cursorModeSyncJob?.cancel()
+        if (webRtc.sendControlPacket(RemoteControlPacket.CursorMode(hideInVideo))) {
+            return
+        }
+        cursorModeSyncJob = scope.launch {
+            repeat(25) {
+                delay(150L)
+                if (activeControllerSession == null || desiredHideCursorInVideo != hideInVideo) return@launch
+                if (webRtc.sendControlPacket(RemoteControlPacket.CursorMode(hideInVideo))) {
+                    return@launch
+                }
+            }
+        }
     }
 
     fun sendMouseButton(
@@ -400,6 +454,7 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
             }
             is SignalingEvent.ServerError -> {
                 if (_controllerState.value is ControllerSessionState.ConnectingSignaling) {
+                    activeControllerSession = null
                     _controllerState.value = ControllerSessionState.Error(event.message)
                 }
             }
@@ -408,7 +463,18 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
     }
 
     private suspend fun handleHostIncomingHello(hello: SignalingEvent.E2eeHello) {
-        if (_hostStatus.value !is HostStatus.WaitingForPeer) {
+        if (HostPlatformBridge.IS_CONTROLLER_ONLY) {
+            signaling.sendPayload(
+                JSONObject()
+                    .put("type", "e2ee_reject")
+                    .put("targetId", hello.fromId)
+                    .put("sessionId", hello.sessionId)
+                    .put("reason", "HOST_NOT_READY")
+                    .put("message", "Perangkat ini menggunakan mode Controller-only."),
+            )
+            return
+        }
+        if (_hostStatus.value !is HostStatus.WaitingForPeer || pendingHostHandshake != null) {
             signaling.sendPayload(
                 JSONObject()
                     .put("type", "e2ee_reject")
@@ -531,6 +597,9 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
             ),
         )
 
+        signaling.ensureFreshIceCredentials(timeoutMs = 2_000L)
+        if (activeControllerSession?.sessionId != ctrl.sessionId) return
+
         val preset = preferences.qualityPresetFlow.first()
         webRtc.startSession(
             iceServers = signaling.getPeerConnectionIceServers(),
@@ -545,41 +614,45 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
                         .put("sdpType", sdp.type.canonicalForm())
                         .put("sdp", sdp.description)
                         .toString()
-                    val enc = crypto.encryptTextToBase64(
-                        aesKey = derived.aesSessionKey,
-                        text = sdpJson,
-                        sequenceNumber = ctrl.outgoingSigSeq.getAndIncrement(),
-                        direction = E2eeCryptoEngine.DIR_CONTROLLER_TO_HOST,
-                    )
-                    signaling.sendPayload(
-                        JSONObject()
-                            .put("type", "webrtc_offer")
-                            .put("targetId", ctrl.targetId)
-                            .put("sessionId", ctrl.sessionId)
-                            .put("clientProof", ctrl.clientProofB64)
-                            .put("payload", enc),
-                    )
+                    synchronized(controllerSigSendLock) {
+                        val enc = crypto.encryptTextToBase64(
+                            aesKey = derived.aesSessionKey,
+                            text = sdpJson,
+                            sequenceNumber = ctrl.outgoingSigSeq.getAndIncrement(),
+                            direction = E2eeCryptoEngine.DIR_CONTROLLER_TO_HOST,
+                        )
+                        signaling.sendPayload(
+                            JSONObject()
+                                .put("type", "webrtc_offer")
+                                .put("targetId", ctrl.targetId)
+                                .put("sessionId", ctrl.sessionId)
+                                .put("clientProof", ctrl.clientProofB64)
+                                .put("payload", enc),
+                        )
+                    }
                 }
 
                 override fun onLocalIceCandidate(candidate: IceCandidate) {
                     val iceJson = JSONObject()
-                        .put("sdpMid", candidate.sdpMid)
+                        .put("sdpMid", candidate.sdpMid ?: "")
                         .put("sdpMLineIndex", candidate.sdpMLineIndex)
                         .put("sdp", candidate.sdp)
                         .toString()
-                    val enc = crypto.encryptTextToBase64(
-                        aesKey = derived.aesSessionKey,
-                        text = iceJson,
-                        sequenceNumber = ctrl.outgoingSigSeq.getAndIncrement(),
-                        direction = E2eeCryptoEngine.DIR_CONTROLLER_TO_HOST,
-                    )
-                    signaling.sendPayload(
-                        JSONObject()
-                            .put("type", "webrtc_ice")
-                            .put("targetId", ctrl.targetId)
-                            .put("sessionId", ctrl.sessionId)
-                            .put("payload", enc),
-                    )
+                    synchronized(controllerSigSendLock) {
+                        val enc = crypto.encryptTextToBase64(
+                            aesKey = derived.aesSessionKey,
+                            text = iceJson,
+                            sequenceNumber = ctrl.outgoingSigSeq.getAndIncrement(),
+                            direction = E2eeCryptoEngine.DIR_CONTROLLER_TO_HOST,
+                        )
+                        signaling.sendPayload(
+                            JSONObject()
+                                .put("type", "webrtc_ice")
+                                .put("targetId", ctrl.targetId)
+                                .put("sessionId", ctrl.sessionId)
+                                .put("payload", enc),
+                        )
+                    }
                 }
 
                 override fun onPeerConnectionStateChanged(state: PeerConnection.PeerConnectionState) {
@@ -615,7 +688,19 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
                                     }
                                 }
                             }
-                            PeerConnection.PeerConnectionState.FAILED,
+                            PeerConnection.PeerConnectionState.FAILED -> {
+                                controllerDisconnectGraceJob?.cancel()
+                                controllerDisconnectGraceJob = null
+                                val wasNegotiating = _controllerState.value is ControllerSessionState.NegotiatingIce
+                                if (wasNegotiating || _controllerState.value is ControllerSessionState.Connected) {
+                                    disconnectControllerSession()
+                                    if (wasNegotiating) {
+                                        _controllerState.value = ControllerSessionState.Error(
+                                            "Koneksi WebRTC/ICE gagal. Periksa jaringan atau ulangi koneksi.",
+                                        )
+                                    }
+                                }
+                            }
                             PeerConnection.PeerConnectionState.CLOSED -> {
                                 controllerDisconnectGraceJob?.cancel()
                                 controllerDisconnectGraceJob = null
@@ -631,11 +716,31 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
                 }
 
                 override fun onControlPacketReceived(packet: RemoteControlPacket) {
-                    if (packet is RemoteControlPacket.HeartbeatPong) {
-                        val rtt = (System.currentTimeMillis() - packet.echoedEpochMs).toInt()
-                        if (rtt in 1..15_000) {
-                            webRtc.updateMeasuredRtt(rtt)
+                    when (packet) {
+                        is RemoteControlPacket.HeartbeatPong -> {
+                            val rtt = (System.currentTimeMillis() - packet.echoedEpochMs).toInt()
+                            if (rtt in 1..15_000) {
+                                webRtc.updateMeasuredRtt(rtt)
+                            }
                         }
+                        is RemoteControlPacket.CursorShape -> {
+                            val decoded = if (packet.visible && packet.rgbaB64.isNotEmpty()) {
+                                runCatching {
+                                    java.util.Base64.getDecoder().decode(packet.rgbaB64)
+                                }.getOrDefault(ByteArray(0))
+                            } else {
+                                ByteArray(0)
+                            }
+                            _cursorSprite.value = RemoteCursorSprite(
+                                visible = packet.visible,
+                                width = packet.width,
+                                height = packet.height,
+                                hotX = packet.hotX,
+                                hotY = packet.hotY,
+                                rgbaBytes = decoded,
+                            )
+                        }
+                        else -> Unit
                     }
                 }
 
@@ -682,11 +787,19 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
             )
         }.getOrNull() ?: return
 
-        val sdpObj = JSONObject(decrypted.second)
-        val remoteSdp = SessionDescription(
-            SessionDescription.Type.fromCanonicalForm(sdpObj.getString("sdpType")),
-            sdpObj.getString("sdp"),
-        )
+        val remoteSdp = runCatching {
+            val sdpObj = JSONObject(decrypted.second)
+            val sdpTypeStr = sdpObj.optString("sdpType", "")
+            val sdpStr = sdpObj.optString("sdp", "")
+            if (sdpTypeStr.isBlank() || sdpStr.isBlank()) {
+                null
+            } else {
+                SessionDescription(
+                    SessionDescription.Type.fromCanonicalForm(sdpTypeStr),
+                    sdpStr,
+                )
+            }
+        }.getOrNull() ?: return
 
         val hostSession = ActivePeerSession(
             sessionId = pending.sessionId,
@@ -709,6 +822,9 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
             )
         }
 
+        signaling.ensureFreshIceCredentials(timeoutMs = 2_000L)
+        if (activeHostSession?.sessionId != hostSession.sessionId) return
+
         val preset = preferences.qualityPresetFlow.first()
         webRtc.startSession(
             iceServers = signaling.getPeerConnectionIceServers(),
@@ -723,40 +839,44 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
                         .put("sdpType", sdp.type.canonicalForm())
                         .put("sdp", sdp.description)
                         .toString()
-                    val enc = crypto.encryptTextToBase64(
-                        aesKey = hostSession.aesKey,
-                        text = sdpJson,
-                        sequenceNumber = hostSession.outgoingSigSeq.getAndIncrement(),
-                        direction = E2eeCryptoEngine.DIR_HOST_TO_CONTROLLER,
-                    )
-                    signaling.sendPayload(
-                        JSONObject()
-                            .put("type", "webrtc_answer")
-                            .put("targetId", hostSession.peerId)
-                            .put("sessionId", hostSession.sessionId)
-                            .put("payload", enc),
-                    )
+                    synchronized(hostSigSendLock) {
+                        val enc = crypto.encryptTextToBase64(
+                            aesKey = hostSession.aesKey,
+                            text = sdpJson,
+                            sequenceNumber = hostSession.outgoingSigSeq.getAndIncrement(),
+                            direction = E2eeCryptoEngine.DIR_HOST_TO_CONTROLLER,
+                        )
+                        signaling.sendPayload(
+                            JSONObject()
+                                .put("type", "webrtc_answer")
+                                .put("targetId", hostSession.peerId)
+                                .put("sessionId", hostSession.sessionId)
+                                .put("payload", enc),
+                        )
+                    }
                 }
 
                 override fun onLocalIceCandidate(candidate: IceCandidate) {
                     val iceJson = JSONObject()
-                        .put("sdpMid", candidate.sdpMid)
+                        .put("sdpMid", candidate.sdpMid ?: "")
                         .put("sdpMLineIndex", candidate.sdpMLineIndex)
                         .put("sdp", candidate.sdp)
                         .toString()
-                    val enc = crypto.encryptTextToBase64(
-                        aesKey = hostSession.aesKey,
-                        text = iceJson,
-                        sequenceNumber = hostSession.outgoingSigSeq.getAndIncrement(),
-                        direction = E2eeCryptoEngine.DIR_HOST_TO_CONTROLLER,
-                    )
-                    signaling.sendPayload(
-                        JSONObject()
-                            .put("type", "webrtc_ice")
-                            .put("targetId", hostSession.peerId)
-                            .put("sessionId", hostSession.sessionId)
-                            .put("payload", enc),
-                    )
+                    synchronized(hostSigSendLock) {
+                        val enc = crypto.encryptTextToBase64(
+                            aesKey = hostSession.aesKey,
+                            text = iceJson,
+                            sequenceNumber = hostSession.outgoingSigSeq.getAndIncrement(),
+                            direction = E2eeCryptoEngine.DIR_HOST_TO_CONTROLLER,
+                        )
+                        signaling.sendPayload(
+                            JSONObject()
+                                .put("type", "webrtc_ice")
+                                .put("targetId", hostSession.peerId)
+                                .put("sessionId", hostSession.sessionId)
+                                .put("payload", enc),
+                        )
+                    }
                 }
 
                 override fun onPeerConnectionStateChanged(state: PeerConnection.PeerConnectionState) {
@@ -774,7 +894,7 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
                                         safetyFingerprint = hostSession.safetyFingerprint,
                                     ),
                                 )
-                                RemoteHostService.updateStatus(
+                                HostPlatformBridge.updateHostNotification(
                                     appContext,
                                     "Terhubung E2EE dengan ${hostSession.peerAlias}",
                                 )
@@ -789,7 +909,7 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
                                             androidDragStart = null
                                             if (_hostStatus.value is HostStatus.Connected) {
                                                 _hostStatus.value = HostStatus.WaitingForPeer()
-                                                RemoteHostService.updateStatus(appContext, "Menunggu koneksi terenkripsi E2EE…")
+                                                HostPlatformBridge.updateHostNotification(appContext, "Menunggu koneksi terenkripsi E2EE…")
                                             }
                                         }
                                     }
@@ -803,7 +923,7 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
                                 androidDragStart = null
                                 if (_hostStatus.value is HostStatus.Connected) {
                                     _hostStatus.value = HostStatus.WaitingForPeer()
-                                    RemoteHostService.updateStatus(appContext, "Menunggu koneksi terenkripsi E2EE…")
+                                    HostPlatformBridge.updateHostNotification(appContext, "Menunggu koneksi terenkripsi E2EE…")
                                 }
                             }
                             else -> Unit
@@ -824,6 +944,10 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
                 }
             },
         )
+        hostSession.webRtcReady = true
+        val bufferedEarlyIce = hostSession.earlyIceCandidates.toList()
+        hostSession.earlyIceCandidates.clear()
+        bufferedEarlyIce.forEach { webRtc.addRemoteIceCandidate(it) }
         webRtc.setRemoteDescriptionAndMaybeAnswer(remoteSdp)
     }
 
@@ -842,11 +966,19 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
         }.getOrNull() ?: return
         ctrl.expectedSigSeq = decrypted.first + 1L
 
-        val sdpObj = JSONObject(decrypted.second)
-        val remoteSdp = SessionDescription(
-            SessionDescription.Type.fromCanonicalForm(sdpObj.getString("sdpType")),
-            sdpObj.getString("sdp"),
-        )
+        val remoteSdp = runCatching {
+            val sdpObj = JSONObject(decrypted.second)
+            val sdpTypeStr = sdpObj.optString("sdpType", "")
+            val sdpStr = sdpObj.optString("sdp", "")
+            if (sdpTypeStr.isBlank() || sdpStr.isBlank()) {
+                null
+            } else {
+                SessionDescription(
+                    SessionDescription.Type.fromCanonicalForm(sdpTypeStr),
+                    sdpStr,
+                )
+            }
+        }.getOrNull() ?: return
         webRtc.setRemoteDescriptionAndMaybeAnswer(remoteSdp)
     }
 
@@ -863,10 +995,8 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
                 )
             }.getOrNull() ?: return
             ctrl.expectedSigSeq = decrypted.first + 1L
-            val obj = JSONObject(decrypted.second)
-            webRtc.addRemoteIceCandidate(
-                IceCandidate(obj.getString("sdpMid"), obj.getInt("sdpMLineIndex"), obj.getString("sdp")),
-            )
+            val candidate = parseIceCandidateSafe(decrypted.second) ?: return
+            webRtc.addRemoteIceCandidate(candidate)
             return
         }
 
@@ -881,12 +1011,22 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
                 )
             }.getOrNull() ?: return
             activeHostSession = host.copy(expectedSigSeq = decrypted.first + 1L)
-            val obj = JSONObject(decrypted.second)
-            webRtc.addRemoteIceCandidate(
-                IceCandidate(obj.getString("sdpMid"), obj.getInt("sdpMLineIndex"), obj.getString("sdp")),
-            )
+            val candidate = parseIceCandidateSafe(decrypted.second) ?: return
+            if (host.webRtcReady) {
+                webRtc.addRemoteIceCandidate(candidate)
+            } else {
+                host.earlyIceCandidates.add(candidate)
+            }
         }
     }
+
+    private fun parseIceCandidateSafe(rawJson: String): IceCandidate? = runCatching {
+        val obj = JSONObject(rawJson)
+        val sdpMid = if (obj.isNull("sdpMid")) "" else obj.optString("sdpMid", "")
+        val sdpMLineIndex = obj.optInt("sdpMLineIndex", 0)
+        val sdp = obj.optString("sdp", "")
+        if (sdp.isBlank()) null else IceCandidate(sdpMid, sdpMLineIndex, sdp)
+    }.getOrNull()
 
     private suspend fun executeHostControlPacket(packet: RemoteControlPacket) {
         if (packet is RemoteControlPacket.HeartbeatPing) {
@@ -901,10 +1041,10 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
 
         when (packet) {
             is RemoteControlPacket.TouchTap -> {
-                AccessibilityBridge.dispatchTap(packet.xNorm, packet.yNorm, packet.isLongPress)
+                HostPlatformBridge.dispatchTap(packet.xNorm, packet.yNorm, packet.isLongPress)
             }
             is RemoteControlPacket.TouchSwipe -> {
-                AccessibilityBridge.dispatchSwipe(
+                HostPlatformBridge.dispatchSwipe(
                     packet.startX,
                     packet.startY,
                     packet.endX,
@@ -917,12 +1057,12 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
                 when (packet.button) {
                     RemoteMouseButton.LEFT -> when (packet.action) {
                         RemoteMouseAction.CLICK -> {
-                            AccessibilityBridge.dispatchTap(packet.xNorm, packet.yNorm, false)
+                            HostPlatformBridge.dispatchTap(packet.xNorm, packet.yNorm, false)
                         }
                         RemoteMouseAction.DOUBLE_CLICK -> {
-                            AccessibilityBridge.dispatchTap(packet.xNorm, packet.yNorm, false)
+                            HostPlatformBridge.dispatchTap(packet.xNorm, packet.yNorm, false)
                             delay(80L)
-                            AccessibilityBridge.dispatchTap(packet.xNorm, packet.yNorm, false)
+                            HostPlatformBridge.dispatchTap(packet.xNorm, packet.yNorm, false)
                         }
                         RemoteMouseAction.DOWN -> {
                             androidDragStart = packet.xNorm to packet.yNorm
@@ -931,42 +1071,56 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
                             val start = androidDragStart
                             androidDragStart = null
                             if (start != null) {
-                                AccessibilityBridge.dispatchSwipe(
-                                    start.first,
-                                    start.second,
-                                    packet.xNorm,
-                                    packet.yNorm,
-                                    200L,
+                                val dist = kotlin.math.hypot(
+                                    (packet.xNorm - start.first).toDouble(),
+                                    (packet.yNorm - start.second).toDouble(),
                                 )
+                                if (dist < 0.015) {
+                                    HostPlatformBridge.dispatchTap(packet.xNorm, packet.yNorm, false)
+                                } else {
+                                    HostPlatformBridge.dispatchSwipe(
+                                        start.first,
+                                        start.second,
+                                        packet.xNorm,
+                                        packet.yNorm,
+                                        200L,
+                                    )
+                                }
                             }
                         }
                     }
-                    RemoteMouseButton.RIGHT -> if (packet.action == RemoteMouseAction.CLICK) {
-                        AccessibilityBridge.dispatchTap(packet.xNorm, packet.yNorm, true)
+                    RemoteMouseButton.RIGHT -> if (
+                        packet.action == RemoteMouseAction.CLICK ||
+                        packet.action == RemoteMouseAction.UP
+                    ) {
+                        HostPlatformBridge.dispatchTap(packet.xNorm, packet.yNorm, true)
                     }
-                    RemoteMouseButton.MIDDLE -> if (packet.action == RemoteMouseAction.CLICK) {
-                        AccessibilityBridge.dispatchSystemAction(RemoteSystemAction.HOME)
+                    RemoteMouseButton.MIDDLE -> if (
+                        packet.action == RemoteMouseAction.CLICK ||
+                        packet.action == RemoteMouseAction.UP
+                    ) {
+                        HostPlatformBridge.dispatchSystemAction(RemoteSystemAction.HOME)
                     }
                 }
             }
             is RemoteControlPacket.MouseScroll -> {
                 val endX = (packet.xNorm + packet.deltaX * 0.12f).coerceIn(0.05f, 0.95f)
                 val endY = (packet.yNorm + packet.deltaY * 0.16f).coerceIn(0.05f, 0.95f)
-                AccessibilityBridge.dispatchSwipe(packet.xNorm, packet.yNorm, endX, endY, 180L)
+                HostPlatformBridge.dispatchSwipe(packet.xNorm, packet.yNorm, endX, endY, 180L)
             }
             is RemoteControlPacket.KeyEvent -> {
                 when (packet.key.trim().uppercase()) {
-                    "BACKSPACE" -> AccessibilityBridge.dispatchBackspace()
-                    "ENTER" -> AccessibilityBridge.dispatchTextInput("\n")
-                    "ESCAPE" -> AccessibilityBridge.dispatchSystemAction(RemoteSystemAction.BACK)
-                    "WIN", "HOME" -> AccessibilityBridge.dispatchSystemAction(RemoteSystemAction.HOME)
+                    "BACKSPACE" -> HostPlatformBridge.dispatchBackspace()
+                    "ENTER" -> HostPlatformBridge.dispatchTextInput("\n")
+                    "ESCAPE" -> HostPlatformBridge.dispatchSystemAction(RemoteSystemAction.BACK)
+                    "WIN", "HOME" -> HostPlatformBridge.dispatchSystemAction(RemoteSystemAction.HOME)
                 }
             }
             is RemoteControlPacket.SystemKey -> {
-                AccessibilityBridge.dispatchSystemAction(packet.action)
+                HostPlatformBridge.dispatchSystemAction(packet.action)
             }
             is RemoteControlPacket.TextInput -> {
-                AccessibilityBridge.dispatchTextInput(packet.text)
+                HostPlatformBridge.dispatchTextInput(packet.text)
             }
             else -> Unit
         }
@@ -994,7 +1148,7 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
             webRtc.stopSession()
             if (_hostStatus.value is HostStatus.Connected) {
                 _hostStatus.value = HostStatus.WaitingForPeer()
-                RemoteHostService.updateStatus(appContext, "Menunggu koneksi terenkripsi E2EE…")
+                HostPlatformBridge.updateHostNotification(appContext, "Menunggu koneksi terenkripsi E2EE…")
             }
         }
     }

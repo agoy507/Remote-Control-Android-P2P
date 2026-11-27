@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 using Microsoft.UI.Xaml.Controls;
 using MultideviceRemote.Crypto;
+using MultideviceRemote.Diagnostics;
 using MultideviceRemote.Model;
 using MultideviceRemote.Network;
 using MultideviceRemote.Rendering;
@@ -25,6 +26,7 @@ public sealed class SessionCoordinator : IAsyncDisposable
 {
     private readonly ILogger<SessionCoordinator> _logger;
     private readonly string _signalingUrl;
+    private readonly string _apiToken;
     private readonly string _myDeviceId;
     private readonly string _myAlias;
     private readonly string _targetDeviceId;
@@ -34,6 +36,7 @@ public sealed class SessionCoordinator : IAsyncDisposable
     private SignalingClient? _signaling;
     private RTCPeerConnection? _peerConnection;
     private RTCDataChannel? _dataChannel;
+    private RTCDataChannel? _realtimeDataChannel;
     private WindowsVideoEndPoint? _videoEndPoint;
     private VideoFrameRenderer? _renderer;
 
@@ -48,10 +51,22 @@ public sealed class SessionCoordinator : IAsyncDisposable
 
     // DataChannel sequence numbers
     private long _outgoingDcSeq = 1L;
+    private long _outgoingRtDcSeq = 1L;
     private long _expectedIncomingDcSeq = 1L;
 
     private EphemeralIceConfig? _iceConfig;
     private CancellationTokenSource? _heartbeatCts;
+    private CancellationTokenSource? _disconnectGraceCts;
+    private volatile bool _manualDisconnect;
+    private volatile bool _disposed;
+    private readonly object _dcSendLock = new();
+    private readonly object _rtSendLock = new();
+    private readonly SemaphoreSlim _outgoingSigSendLock = new(1, 1);
+    private readonly object _sigIceLock = new();
+    private bool _offerSent;
+    private readonly List<string> _pendingOutgoingIce = new();
+    private bool _remoteDescriptionSet;
+    private readonly List<RTCIceCandidateInit> _pendingIncomingIce = new();
 
     // ── Events ────────────────────────────────────────────────────────────────
     public event Action? OnConnected;
@@ -66,9 +81,11 @@ public sealed class SessionCoordinator : IAsyncDisposable
         string myAlias,
         string targetDeviceId,
         string targetPassword,
-        SwapChainPanel swapChainPanel)
+        SwapChainPanel swapChainPanel,
+        string apiToken = "")
     {
         _signalingUrl = signalingUrl;
+        _apiToken = apiToken;
         _myDeviceId = DeviceIdUtil.Normalize(myDeviceId);
         _myAlias = myAlias;
         _targetDeviceId = DeviceIdUtil.Normalize(targetDeviceId);
@@ -81,16 +98,36 @@ public sealed class SessionCoordinator : IAsyncDisposable
 
     public async Task StartAsync()
     {
-        _signaling = new SignalingClient(_signalingUrl);
+        _signaling = new SignalingClient(_signalingUrl, _apiToken);
 
-        _signaling.OnRegistered    += OnSignalingRegistered;
-        _signaling.OnE2eeAck       += OnE2eeAck;
-        _signaling.OnE2eeReject    += OnE2eeReject;
-        _signaling.OnAnswer        += OnSignalingAnswer;
-        _signaling.OnIceCandidate  += OnSignalingIceCandidate;
-        _signaling.OnSessionEnded  += reason => OnDisconnected?.Invoke(reason);
-        _signaling.OnDisconnected  += () => OnDisconnected?.Invoke("Signaling terputus.");
-        _signaling.OnError         += err => OnError?.Invoke(err);
+        _signaling.OnRegistered        += OnSignalingRegistered;
+        _signaling.OnE2eeAck           += OnE2eeAck;
+        _signaling.OnE2eeReject        += OnE2eeReject;
+        _signaling.OnWebRtcAnswer      += OnSignalingAnswer;
+        _signaling.OnWebRtcIce         += OnSignalingIceCandidate;
+        _signaling.OnSessionEndedWithId += (sessionId, reason) =>
+        {
+            if (_disposed || _manualDisconnect) return;
+            if (string.IsNullOrEmpty(sessionId) || sessionId == _sessionId)
+            {
+                OnDisconnected?.Invoke(reason);
+            }
+        };
+        _signaling.OnReplaced          += reason =>
+        {
+            if (!_disposed && !_manualDisconnect)
+            {
+                OnDisconnected?.Invoke(reason);
+            }
+        };
+        _signaling.OnDisconnected      += () =>
+        {
+            if (!_manualDisconnect && !_disposed)
+            {
+                OnDisconnected?.Invoke("Signaling terputus.");
+            }
+        };
+        _signaling.OnError             += err => OnError?.Invoke(err);
 
         OnStatusUpdate?.Invoke("Menghubungkan ke signaling server…");
         await _signaling.ConnectAsync(_myDeviceId, _myAlias);
@@ -103,22 +140,45 @@ public sealed class SessionCoordinator : IAsyncDisposable
     /// </summary>
     public async Task SendInputAsync(RemoteControlPacket packet)
     {
-        if (_dataChannel?.readyState != RTCDataChannelState.open) return;
-        if (_sessionKeys == null) return;
+        if (_disposed || _manualDisconnect) return;
 
         try
         {
             byte[] plain = ControlPacketCodec.Encode(packet);
-            long seq = Interlocked.Increment(ref _outgoingDcSeq);
+            if (packet is MouseMovePacket)
+            {
+                lock (_rtSendLock)
+                {
+                    if (!_disposed && !_manualDisconnect &&
+                        _realtimeDataChannel?.readyState == RTCDataChannelState.open &&
+                        _sessionKeys != null)
+                    {
+                        long rtSeq = Interlocked.Increment(ref _outgoingRtDcSeq);
+                        byte[] encrypted = _crypto.EncryptEnvelope(
+                            aesKey: _sessionKeys.AesSessionKey,
+                            plaintext: plain,
+                            sequenceNumber: rtSeq,
+                            direction: E2eeCryptoEngine.DirControllerToHost
+                        );
+                        _realtimeDataChannel.send(encrypted);
+                        return;
+                    }
+                }
+            }
+            lock (_dcSendLock)
+            {
+                if (_disposed || _manualDisconnect || _dataChannel?.readyState != RTCDataChannelState.open || _sessionKeys == null)
+                    return;
 
-            byte[] encrypted = _crypto.EncryptEnvelope(
-                aesKey: _sessionKeys.AesSessionKey,
-                plaintext: plain,
-                sequenceNumber: seq,
-                direction: E2eeCryptoEngine.DirControllerToHost
-            );
-
-            _dataChannel.send(encrypted);
+                long seq = Interlocked.Increment(ref _outgoingDcSeq);
+                byte[] encrypted = _crypto.EncryptEnvelope(
+                    aesKey: _sessionKeys.AesSessionKey,
+                    plaintext: plain,
+                    sequenceNumber: seq,
+                    direction: E2eeCryptoEngine.DirControllerToHost
+                );
+                _dataChannel.send(encrypted);
+            }
         }
         catch (Exception ex)
         {
@@ -130,6 +190,8 @@ public sealed class SessionCoordinator : IAsyncDisposable
 
     public async Task DisconnectAsync()
     {
+        _manualDisconnect = true;
+        CancelDisconnectGrace();
         _heartbeatCts?.Cancel();
         _peerConnection?.close();
         if (_signaling != null)
@@ -148,6 +210,12 @@ public sealed class SessionCoordinator : IAsyncDisposable
     private async void OnSignalingRegistered(EphemeralIceConfig iceConfig)
     {
         _iceConfig = iceConfig;
+        if (_myInit != null)
+        {
+            _logger.LogDebug("Kredensial ICE/TURN diperbarui via re-register.");
+            return;
+        }
+
         _logger.LogInformation("Signaling registered. Mengirim e2ee_hello ke {Target}...", _targetDeviceId);
         OnStatusUpdate?.Invoke("Terhubung ke signaling. Handshake enkripsi E2EE…");
 
@@ -231,68 +299,146 @@ public sealed class SessionCoordinator : IAsyncDisposable
         OnError?.Invoke(message);
     }
 
-    private async void OnSignalingAnswer(string fromId, string payloadEncryptedB64)
+    private void OnSignalingAnswer(WebRtcAnswerPayload answer)
     {
-        if (_peerConnection == null || _sessionKeys == null) return;
-        _logger.LogInformation("WebRTC answer diterima dari {From}", fromId);
+        var pc = _peerConnection;
+        var keys = _sessionKeys;
+        if (_disposed || pc == null || keys == null || answer.SessionId != _sessionId) return;
+        _logger.LogInformation("WebRTC answer diterima dari {From}", answer.FromId);
+
+        RTCSessionDescriptionInit desc;
+        lock (_sigIceLock)
+        {
+            try
+            {
+                var (seq, plainJson) = _crypto.DecryptBase64ToText(
+                    aesKey: keys.AesSessionKey,
+                    payloadB64: answer.EncryptedSdpB64,
+                    expectedDirection: E2eeCryptoEngine.DirHostToController,
+                    minSequenceNumber: _expectedIncomingSigSeq
+                );
+                _expectedIncomingSigSeq = seq + 1L;
+
+                var node = JsonNode.Parse(plainJson);
+                var sdp = node?["sdp"]?.GetValue<string>() ?? "";
+                desc = new RTCSessionDescriptionInit
+                {
+                    type = RTCSdpType.answer,
+                    sdp = sdp
+                };
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Gagal mendekripsi SDP Answer");
+                OnError?.Invoke("Gagal memproses SDP answer dari host.");
+                return;
+            }
+        }
 
         try
         {
-            var (seq, plainJson) = _crypto.DecryptBase64ToText(
-                aesKey: _sessionKeys.AesSessionKey,
-                payloadB64: payloadEncryptedB64,
-                expectedDirection: E2eeCryptoEngine.DirHostToController,
-                minSequenceNumber: _expectedIncomingSigSeq
-            );
-            _expectedIncomingSigSeq = seq + 1L;
-
-            var node = JsonNode.Parse(plainJson);
-            var sdp = node?["sdp"]?.GetValue<string>() ?? "";
-
-            var desc = new RTCSessionDescriptionInit
+            var setResult = pc.setRemoteDescription(desc);
+            if (setResult != SetDescriptionResultEnum.OK)
             {
-                type = RTCSdpType.answer,
-                sdp = sdp
-            };
-            _peerConnection.setRemoteDescription(desc);
+                throw new InvalidOperationException($"setRemoteDescription gagal: {setResult}");
+            }
+
+            List<RTCIceCandidateInit> buffered;
+            lock (_sigIceLock)
+            {
+                _remoteDescriptionSet = true;
+                buffered = new List<RTCIceCandidateInit>(_pendingIncomingIce);
+                _pendingIncomingIce.Clear();
+            }
+
+            foreach (var candidateInit in buffered)
+            {
+                if (!IceServerHelper.ShouldAcceptRemoteIceCandidate(candidateInit.candidate, out var skipReason))
+                {
+                    _logger.LogDebug("Skip buffered remote ICE candidate ({Reason}): {Candidate}", skipReason, candidateInit.candidate);
+                    continue;
+                }
+                try
+                {
+                    pc.addIceCandidate(candidateInit);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Gagal menambahkan buffered ICE candidate");
+                }
+            }
+
             OnStatusUpdate?.Invoke("WebRTC answer terkonfigurasi. Memulai streaming…");
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Gagal mendekripsi atau memproses SDP Answer");
+            _logger.LogError(ex, "Gagal memproses SDP Answer");
             OnError?.Invoke("Gagal memproses SDP answer dari host.");
         }
     }
 
-    private void OnSignalingIceCandidate(string fromId, string payloadEncryptedB64)
+    private void OnSignalingIceCandidate(WebRtcIcePayload ice)
     {
-        if (_peerConnection == null || _sessionKeys == null) return;
+        var pc = _peerConnection;
+        var keys = _sessionKeys;
+        if (_disposed || pc == null || keys == null || ice.SessionId != _sessionId) return;
 
-        try
+        RTCIceCandidateInit? immediateCandidate = null;
+        lock (_sigIceLock)
         {
-            var (seq, plainJson) = _crypto.DecryptBase64ToText(
-                aesKey: _sessionKeys.AesSessionKey,
-                payloadB64: payloadEncryptedB64,
-                expectedDirection: E2eeCryptoEngine.DirHostToController,
-                minSequenceNumber: _expectedIncomingSigSeq
-            );
-            _expectedIncomingSigSeq = seq + 1L;
-
-            var node = JsonNode.Parse(plainJson);
-            var sdp = node?["sdp"]?.GetValue<string>() ?? "";
-            var sdpMid = node?["sdpMid"]?.GetValue<string>() ?? "";
-            var sdpMLineIndex = node?["sdpMLineIndex"]?.GetValue<ushort>() ?? 0;
-
-            _peerConnection.addIceCandidate(new RTCIceCandidateInit
+            try
             {
-                candidate = sdp,
-                sdpMid = sdpMid,
-                sdpMLineIndex = sdpMLineIndex
-            });
+                var (seq, plainJson) = _crypto.DecryptBase64ToText(
+                    aesKey: keys.AesSessionKey,
+                    payloadB64: ice.EncryptedCandidateB64,
+                    expectedDirection: E2eeCryptoEngine.DirHostToController,
+                    minSequenceNumber: _expectedIncomingSigSeq
+                );
+                _expectedIncomingSigSeq = seq + 1L;
+
+                var node = JsonNode.Parse(plainJson);
+                var sdp = node?["sdp"]?.GetValue<string>() ?? "";
+                var sdpMid = node?["sdpMid"]?.GetValue<string>() ?? "";
+                var sdpMLineIndex = node?["sdpMLineIndex"]?.GetValue<ushort>() ?? 0;
+
+                var candidateInit = new RTCIceCandidateInit
+                {
+                    candidate = sdp,
+                    sdpMid = sdpMid,
+                    sdpMLineIndex = sdpMLineIndex
+                };
+
+                if (_remoteDescriptionSet)
+                {
+                    immediateCandidate = candidateInit;
+                }
+                else
+                {
+                    _pendingIncomingIce.Add(candidateInit);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Gagal mendekripsi atau menambahkan ICE candidate");
+                return;
+            }
         }
-        catch (Exception ex)
+
+        if (immediateCandidate != null)
         {
-            _logger.LogError(ex, "Gagal mendekripsi atau menambahkan ICE candidate");
+            if (!IceServerHelper.ShouldAcceptRemoteIceCandidate(immediateCandidate.candidate, out var skipReason))
+            {
+                _logger.LogDebug("Skip remote ICE candidate ({Reason}): {Candidate}", skipReason, immediateCandidate.candidate);
+                return;
+            }
+            try
+            {
+                pc.addIceCandidate(immediateCandidate);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Gagal menambahkan ICE candidate");
+            }
         }
     }
 
@@ -300,21 +446,28 @@ public sealed class SessionCoordinator : IAsyncDisposable
 
     private async Task CreatePeerConnectionAndOfferAsync(EphemeralIceConfig iceConfig, string clientProofB64)
     {
-        var config = new RTCConfiguration
+        lock (_sigIceLock)
         {
-            iceServers = iceConfig.IceServers.Select(s => new RTCIceServer
-            {
-                urls = string.Join(",", s.Urls),
-                username = s.Username,
-                credential = s.Credential
-            }).ToList()
-        };
+            _offerSent = false;
+            _remoteDescriptionSet = false;
+            _pendingOutgoingIce.Clear();
+            _pendingIncomingIce.Clear();
+        }
 
-        _peerConnection = new RTCPeerConnection(config);
+        var iceServers = await IceServerHelper.BuildSipSorceryIceServersAsync(iceConfig, _logger);
+        SessionLogWriter.Append($"[Controller] ICE config prepared ({iceServers.Count} servers: {string.Join(", ", iceServers.Select(s => s.urls))})");
 
-        // 1. DataChannel untuk kontrol input
+        _peerConnection = IceServerHelper.CreateSipSorceryPeerConnection(iceServers, _logger);
+        _peerConnection.MaxReconstructedVideoFrameSize = 2 * 1024 * 1024;
+
+        // 1. DataChannel untuk kontrol input (reliable + channel realtime unordered khusus MouseMove)
         var dcInit = new RTCDataChannelInit { ordered = true };
         _dataChannel = await _peerConnection.createDataChannel("control", dcInit);
+        _realtimeDataChannel = await _peerConnection.createDataChannel("control-rt", new RTCDataChannelInit
+        {
+            ordered = false,
+            maxRetransmits = 0
+        });
 
         _dataChannel.onopen += () =>
         {
@@ -377,45 +530,69 @@ public sealed class SessionCoordinator : IAsyncDisposable
             _renderer?.RenderDecodedSample(sample, (int)width, (int)height, stride, pixelFormat);
         };
 
-        // 3. ICE Candidates -> Signaling
+        // 3. ICE Candidates -> Signaling (buffered hingga webrtc_offer terkirim agar seq & urutan tetap konsisten)
+        var createdPc = _peerConnection;
         _peerConnection.onicecandidate += candidate =>
         {
-            if (candidate == null || _sessionKeys == null) return;
+            if (candidate == null || string.IsNullOrWhiteSpace(candidate.candidate)) return;
+            if (_sessionKeys == null || _peerConnection != createdPc) return;
+
+            SessionLogWriter.Append($"[Controller] Local ICE candidate: {candidate.ToShortString()}");
 
             var iceJson = JsonSerializer.Serialize(new
             {
-                sdpMid = candidate.sdpMid,
+                sdpMid = candidate.sdpMid ?? "",
                 sdpMLineIndex = candidate.sdpMLineIndex,
                 sdp = candidate.candidate
             });
 
-            try
+            bool sendNow;
+            lock (_sigIceLock)
             {
-                long seq = Interlocked.Increment(ref _outgoingSigSeq);
-                var encrypted = _crypto.EncryptTextToBase64(
-                    aesKey: _sessionKeys.AesSessionKey,
-                    text: iceJson,
-                    sequenceNumber: seq,
-                    direction: E2eeCryptoEngine.DirControllerToHost
-                );
-                _ = _signaling?.SendEncryptedIceCandidateAsync(_targetDeviceId, encrypted, _sessionId);
+                if (_offerSent)
+                {
+                    sendNow = true;
+                }
+                else
+                {
+                    _pendingOutgoingIce.Add(iceJson);
+                    sendNow = false;
+                }
             }
-            catch (Exception ex)
+
+            if (sendNow)
             {
-                _logger.LogError(ex, "Gagal mengenkripsi dan mengirim ICE candidate");
+                _ = SendLocalIceCandidateSerializedAsync(createdPc, iceJson);
             }
         };
 
         // 4. Connection State Tracking
+        _peerConnection.oniceconnectionstatechange += iceState =>
+        {
+            if (_peerConnection != createdPc || _disposed || _manualDisconnect) return;
+            _logger.LogInformation("Controller ICE connection state: {IceState}", iceState);
+            SessionLogWriter.Append($"[Controller] ICE connection state={iceState}");
+        };
+
         _peerConnection.onconnectionstatechange += state =>
         {
+            if (_peerConnection != createdPc || _disposed || _manualDisconnect) return;
             _logger.LogInformation("PeerConnection state: {State}", state);
+            SessionLogWriter.Append($"[Controller] PeerConnection state={state}");
             if (state == RTCPeerConnectionState.connected)
             {
+                CancelDisconnectGrace();
                 OnStatusUpdate?.Invoke("WebRTC P2P tersambung!");
             }
-            else if (state == RTCPeerConnectionState.failed || state == RTCPeerConnectionState.disconnected)
+            else if (state == RTCPeerConnectionState.disconnected)
             {
+                OnStatusUpdate?.Invoke("🟡 Koneksi tidak stabil • Menunggu pemulihan…");
+                ScheduleDisconnectGrace(createdPc);
+            }
+            else if (state == RTCPeerConnectionState.failed ||
+                     state == RTCPeerConnectionState.closed)
+            {
+                CancelDisconnectGrace();
                 OnDisconnected?.Invoke($"Koneksi WebRTC {state}");
             }
         };
@@ -430,17 +607,67 @@ public sealed class SessionCoordinator : IAsyncDisposable
             sdp = offer.sdp
         });
 
-        long offerSeq = Interlocked.Increment(ref _outgoingSigSeq);
-        var encryptedSdp = _crypto.EncryptTextToBase64(
-            aesKey: _sessionKeys!.AesSessionKey,
-            text: sdpJson,
-            sequenceNumber: offerSeq,
-            direction: E2eeCryptoEngine.DirControllerToHost
-        );
+        await _outgoingSigSendLock.WaitAsync();
+        try
+        {
+            if (_peerConnection != createdPc || _sessionKeys == null || _signaling == null) return;
 
-        await _signaling!.SendEncryptedOfferAsync(_targetDeviceId, _sessionId, encryptedSdp, clientProofB64);
+            long offerSeq = Interlocked.Increment(ref _outgoingSigSeq);
+            var encryptedSdp = _crypto.EncryptTextToBase64(
+                aesKey: _sessionKeys.AesSessionKey,
+                text: sdpJson,
+                sequenceNumber: offerSeq,
+                direction: E2eeCryptoEngine.DirControllerToHost
+            );
+
+            await _signaling.SendEncryptedOfferAsync(_targetDeviceId, _sessionId, encryptedSdp, clientProofB64);
+        }
+        finally
+        {
+            _outgoingSigSendLock.Release();
+        }
+
+        List<string> queuedOutgoingIce;
+        lock (_sigIceLock)
+        {
+            _offerSent = true;
+            queuedOutgoingIce = new List<string>(_pendingOutgoingIce);
+            _pendingOutgoingIce.Clear();
+        }
+
+        foreach (var iceJson in queuedOutgoingIce)
+        {
+            await SendLocalIceCandidateSerializedAsync(createdPc, iceJson);
+        }
+
         _logger.LogInformation("Offer terenkripsi berhasil dikirim ke {Target}", _targetDeviceId);
         OnStatusUpdate?.Invoke("WebRTC offer dikirim. Menunggu respons host…");
+    }
+
+    private async Task SendLocalIceCandidateSerializedAsync(RTCPeerConnection expectedPc, string iceJson)
+    {
+        await _outgoingSigSendLock.WaitAsync();
+        try
+        {
+            if (_peerConnection != expectedPc || _sessionKeys == null || _signaling == null) return;
+
+            long seq = Interlocked.Increment(ref _outgoingSigSeq);
+            var encrypted = _crypto.EncryptTextToBase64(
+                aesKey: _sessionKeys.AesSessionKey,
+                text: iceJson,
+                sequenceNumber: seq,
+                direction: E2eeCryptoEngine.DirControllerToHost
+            );
+            await _signaling.SendEncryptedIceCandidateAsync(_targetDeviceId, encrypted, _sessionId);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Gagal mengenkripsi dan mengirim ICE candidate");
+        }
+        finally
+        {
+            _outgoingSigSendLock.Release();
+        }
     }
 
     private void StartHeartbeatLoop()
@@ -462,10 +689,50 @@ public sealed class SessionCoordinator : IAsyncDisposable
         }, token);
     }
 
+    private void ScheduleDisconnectGrace(RTCPeerConnection expectedPc)
+    {
+        var nextCts = new CancellationTokenSource();
+        var prevCts = Interlocked.Exchange(ref _disconnectGraceCts, nextCts);
+        if (prevCts != null)
+        {
+            try { prevCts.Cancel(); } catch { /* ignore */ }
+            try { prevCts.Dispose(); } catch { /* ignore */ }
+        }
+
+        var token = nextCts.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(12), token);
+                if (token.IsCancellationRequested || _disposed || _manualDisconnect) return;
+                if (_peerConnection == expectedPc &&
+                    expectedPc.connectionState != RTCPeerConnectionState.connected)
+                {
+                    OnDisconnected?.Invoke("Koneksi WebRTC terputus (timeout pemulihan 12 detik)");
+                }
+            }
+            catch (OperationCanceledException) { /* recovered or closed */ }
+        }, token);
+    }
+
+    private void CancelDisconnectGrace()
+    {
+        var cts = Interlocked.Exchange(ref _disconnectGraceCts, null);
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { /* ignore */ }
+            try { cts.Dispose(); } catch { /* ignore */ }
+        }
+    }
+
     // ── Dispose ───────────────────────────────────────────────────────────────
 
     public async ValueTask DisposeAsync()
     {
+        _disposed = true;
+        _manualDisconnect = true;
+        CancelDisconnectGrace();
         await DisconnectAsync();
         _peerConnection?.Dispose();
         _renderer?.Dispose();

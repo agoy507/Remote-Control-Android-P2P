@@ -2,19 +2,14 @@ package com.agoy507.mdremote.webrtc
 
 import android.content.Context
 import android.content.Intent
-import android.hardware.display.DisplayManager
-import android.media.projection.MediaProjection
-import android.os.Handler
-import android.os.Looper
-import android.view.Display
 import com.agoy507.mdremote.crypto.E2eeCryptoEngine
 import com.agoy507.mdremote.model.ConnectionTelemetry
 import com.agoy507.mdremote.model.ControlPacketCodec
 import com.agoy507.mdremote.model.RemoteControlPacket
 import com.agoy507.mdremote.model.RemoteRouteType
 import com.agoy507.mdremote.model.StreamQualityPreset
-import com.agoy507.mdremote.service.AccessibilityBridge
-import com.agoy507.mdremote.service.HostDisplayHelper
+import com.agoy507.mdremote.platform.HostCaptureHandle
+import com.agoy507.mdremote.platform.HostPlatformBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -34,16 +29,10 @@ import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.RTCStatsReport
-import org.webrtc.RtpParameters
-import org.webrtc.RtpSender
 import org.webrtc.RtpTransceiver
-import org.webrtc.ScreenCapturerAndroid
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
-import org.webrtc.SurfaceTextureHelper
-import org.webrtc.VideoCapturer
 import org.webrtc.VideoSink
-import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicLong
@@ -67,11 +56,8 @@ class WebRtcRemoteManager(
     private var factory: PeerConnectionFactory? = null
     private var peerConnection: PeerConnection? = null
     private var dataChannel: DataChannel? = null
-    private var videoCapturer: VideoCapturer? = null
-    private var videoSource: VideoSource? = null
-    private var localVideoTrack: VideoTrack? = null
-    private var localVideoSender: RtpSender? = null
-    private var surfaceTextureHelper: SurfaceTextureHelper? = null
+    private var realtimeDataChannel: DataChannel? = null
+    private var hostCaptureHandle: HostCaptureHandle? = null
     private var remoteVideoTrack: VideoTrack? = null
     private var attachedRenderer: VideoSink? = null
 
@@ -84,11 +70,16 @@ class WebRtcRemoteManager(
 
     private val outgoingSeq = AtomicLong(1L)
     private val expectedIncomingSeq = AtomicLong(1L)
+    private val outgoingRtSeq = AtomicLong(1L)
+    private val expectedIncomingRtSeq = AtomicLong(1L)
 
-    private var currentHostPreset: StreamQualityPreset = StreamQualityPreset.SHARP_HD
-    @Volatile private var activeCaptureWidth: Int = 0
-    @Volatile private var activeCaptureHeight: Int = 0
-    private var displayListener: DisplayManager.DisplayListener? = null
+    private val iceQueueLock = Any()
+    private val dcSendLock = Any()
+    private val rtSendLock = Any()
+    private var remoteDescriptionSet = false
+    private val pendingRemoteIceCandidates = mutableListOf<IceCandidate>()
+    private var localSdpDispatched = false
+    private val pendingLocalIceCandidates = mutableListOf<IceCandidate>()
 
     private val _telemetry = MutableStateFlow(ConnectionTelemetry())
     val telemetry: StateFlow<ConnectionTelemetry> = _telemetry.asStateFlow()
@@ -124,6 +115,14 @@ class WebRtcRemoteManager(
         this.isControllerRole = isController
         outgoingSeq.set(1L)
         expectedIncomingSeq.set(1L)
+        outgoingRtSeq.set(1L)
+        expectedIncomingRtSeq.set(1L)
+        synchronized(iceQueueLock) {
+            remoteDescriptionSet = false
+            pendingRemoteIceCandidates.clear()
+            localSdpDispatched = false
+            pendingLocalIceCandidates.clear()
+        }
         lastBytesCount = 0L
         lastBytesTimestampMs = System.currentTimeMillis()
         _telemetry.value = ConnectionTelemetry(
@@ -148,7 +147,17 @@ class WebRtcRemoteManager(
                 override fun onIceGatheringChange(newState: PeerConnection.IceGatheringState?) = Unit
 
                 override fun onIceCandidate(candidate: IceCandidate) {
-                    callbacks?.onLocalIceCandidate(candidate)
+                    val dispatchNow = synchronized(iceQueueLock) {
+                        if (localSdpDispatched) {
+                            true
+                        } else {
+                            pendingLocalIceCandidates.add(candidate)
+                            false
+                        }
+                    }
+                    if (dispatchNow) {
+                        callbacks?.onLocalIceCandidate(candidate)
+                    }
                 }
 
                 override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) = Unit
@@ -193,135 +202,40 @@ class WebRtcRemoteManager(
                 DataChannel.Init().apply { ordered = true },
             )
             bindDataChannel(dc)
+            val rtDc = pc.createDataChannel(
+                "kendali-e2ee-rt",
+                DataChannel.Init().apply {
+                    ordered = false
+                    maxRetransmits = 0
+                },
+            )
+            bindDataChannel(rtDc)
         } else {
             if (mediaProjectionIntent == null) {
                 callbacks?.onError("Izin MediaProjection tidak tersedia untuk mode Host.")
                 return
             }
-            setupHostScreenCapture(pcFactory, pc, mediaProjectionIntent, qualityPreset)
+            hostCaptureHandle = HostPlatformBridge.startHostScreenCapture(
+                context = context,
+                eglBase = eglBase,
+                pcFactory = pcFactory,
+                pc = pc,
+                projectionIntent = mediaProjectionIntent,
+                preset = qualityPreset,
+                onCaptureStopped = { callbacks?.onScreenCaptureStopped() },
+                onError = { message -> callbacks?.onError(message) },
+            )
         }
 
         startTelemetryLoop()
     }
 
-    private fun getRealDisplayDimensions(): Pair<Int, Int> =
-        HostDisplayHelper.getRealDisplayDimensions(context)
-
-    private fun calculateCaptureDimensions(preset: StreamQualityPreset): Pair<Int, Int> {
-        val (realW, realH) = getRealDisplayDimensions()
-        return HostDisplayHelper.computeCaptureDimensionsForPreset(realW, realH, preset)
-    }
-
-    private fun setupHostScreenCapture(
-        pcFactory: PeerConnectionFactory,
-        pc: PeerConnection,
-        projectionIntent: Intent,
-        preset: StreamQualityPreset,
-    ) {
-        currentHostPreset = preset
-        val capturer = ScreenCapturerAndroid(
-            projectionIntent,
-            object : MediaProjection.Callback() {
-                override fun onStop() {
-                    callbacks?.onScreenCaptureStopped()
-                }
-
-                override fun onCapturedContentResize(width: Int, height: Int) {
-                    syncCaptureDimensionsForDisplayChange()
-                }
-            },
-        )
-        videoCapturer = capturer
-        val helper = SurfaceTextureHelper.create("KendaliScreenCapture", eglBase.eglBaseContext)
-        surfaceTextureHelper = helper
-        val source = pcFactory.createVideoSource(true)
-        videoSource = source
-        capturer.initialize(helper, context.applicationContext, source.capturerObserver)
-        val (capW, capH) = calculateCaptureDimensions(preset)
-        runCatching {
-            capturer.startCapture(capW, capH, preset.fps)
-        }.onFailure { err ->
-            callbacks?.onError("Gagal memulai tangkapan layar: ${err.message}")
-            return
-        }
-        activeCaptureWidth = capW
-        activeCaptureHeight = capH
-        AccessibilityBridge.updateCaptureDimensions(capW, capH)
-        registerHostDisplayListener()
-
-        val track = pcFactory.createVideoTrack("KENDALI_SCREEN_V0", source)
-        track.setEnabled(true)
-        localVideoTrack = track
-        localVideoSender = pc.addTrack(track, listOf("kendali-stream"))
-        applyBitrateLimit(preset)
-    }
-
-    private fun registerHostDisplayListener() {
-        unregisterHostDisplayListener()
-        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return
-        val listener = object : DisplayManager.DisplayListener {
-            override fun onDisplayAdded(displayId: Int) = Unit
-            override fun onDisplayRemoved(displayId: Int) = Unit
-            override fun onDisplayChanged(displayId: Int) {
-                if (displayId == Display.DEFAULT_DISPLAY) {
-                    syncCaptureDimensionsForDisplayChange()
-                }
-            }
-        }
-        displayListener = listener
-        dm.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
-    }
-
-    private fun unregisterHostDisplayListener() {
-        val listener = displayListener ?: return
-        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-        runCatching { dm?.unregisterDisplayListener(listener) }
-        displayListener = null
-    }
-
-    private fun syncCaptureDimensionsForDisplayChange() {
-        if (isControllerRole || videoCapturer == null) return
-        val (newW, newH) = calculateCaptureDimensions(currentHostPreset)
-        if (newW != activeCaptureWidth || newH != activeCaptureHeight) {
-            activeCaptureWidth = newW
-            activeCaptureHeight = newH
-            AccessibilityBridge.updateCaptureDimensions(newW, newH)
-            runCatching {
-                videoCapturer?.changeCaptureFormat(newW, newH, currentHostPreset.fps)
-            }
-        }
-    }
-
     fun updateQualityPreset(preset: StreamQualityPreset) {
         if (!isControllerRole) {
-            currentHostPreset = preset
-            val (capW, capH) = calculateCaptureDimensions(preset)
-            activeCaptureWidth = capW
-            activeCaptureHeight = capH
-            AccessibilityBridge.updateCaptureDimensions(capW, capH)
-            runCatching {
-                videoCapturer?.changeCaptureFormat(capW, capH, preset.fps)
-            }
-            applyBitrateLimit(preset)
+            hostCaptureHandle?.updateQualityPreset(preset)
         } else {
             sendControlPacket(RemoteControlPacket.QualityChange(preset))
         }
-    }
-
-    private fun applyBitrateLimit(preset: StreamQualityPreset) {
-        val sender = localVideoSender ?: return
-        val params = sender.parameters ?: return
-        params.degradationPreference = when (preset) {
-            StreamQualityPreset.ULTRA_LOW_LATENCY -> RtpParameters.DegradationPreference.BALANCED
-            else -> RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
-        }
-        for (encoding in params.encodings) {
-            encoding.maxBitrateBps = preset.maxBitrateKbps * 1000
-            encoding.minBitrateBps = (preset.maxBitrateKbps * 350).coerceAtLeast(600_000)
-            encoding.maxFramerate = preset.fps
-            encoding.scaleResolutionDownBy = 1.0
-        }
-        sender.parameters = params
     }
 
     fun createOffer() {
@@ -334,7 +248,7 @@ class WebRtcRemoteManager(
             object : SimpleSdpObserver("createOffer") {
                 override fun onCreateSuccess(sdp: SessionDescription) {
                     pc.setLocalDescription(SimpleSdpObserver("setLocalOffer"), sdp)
-                    callbacks?.onLocalSdpCreated(sdp)
+                    dispatchLocalSdpAndFlushIce(sdp)
                 }
             },
             constraints,
@@ -346,6 +260,14 @@ class WebRtcRemoteManager(
         pc.setRemoteDescription(
             object : SimpleSdpObserver("setRemoteDescription") {
                 override fun onSetSuccess() {
+                    val bufferedRemote = synchronized(iceQueueLock) {
+                        remoteDescriptionSet = true
+                        pendingRemoteIceCandidates.toList().also { pendingRemoteIceCandidates.clear() }
+                    }
+                    for (candidate in bufferedRemote) {
+                        pc.addIceCandidate(candidate)
+                    }
+
                     if (sdp.type == SessionDescription.Type.OFFER) {
                         val constraints = MediaConstraints().apply {
                             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
@@ -355,7 +277,7 @@ class WebRtcRemoteManager(
                             object : SimpleSdpObserver("createAnswer") {
                                 override fun onCreateSuccess(answer: SessionDescription) {
                                     pc.setLocalDescription(SimpleSdpObserver("setLocalAnswer"), answer)
-                                    callbacks?.onLocalSdpCreated(answer)
+                                    dispatchLocalSdpAndFlushIce(answer)
                                 }
                             },
                             constraints,
@@ -367,8 +289,31 @@ class WebRtcRemoteManager(
         )
     }
 
+    private fun dispatchLocalSdpAndFlushIce(sdp: SessionDescription) {
+        val cb = callbacks ?: return
+        cb.onLocalSdpCreated(sdp)
+        val bufferedLocal = synchronized(iceQueueLock) {
+            localSdpDispatched = true
+            pendingLocalIceCandidates.toList().also { pendingLocalIceCandidates.clear() }
+        }
+        for (candidate in bufferedLocal) {
+            cb.onLocalIceCandidate(candidate)
+        }
+    }
+
     fun addRemoteIceCandidate(candidate: IceCandidate) {
-        peerConnection?.addIceCandidate(candidate)
+        val pc = peerConnection ?: return
+        val canAddNow = synchronized(iceQueueLock) {
+            if (remoteDescriptionSet) {
+                true
+            } else {
+                pendingRemoteIceCandidates.add(candidate)
+                false
+            }
+        }
+        if (canAddNow) {
+            pc.addIceCandidate(candidate)
+        }
     }
 
     fun attachVideoRenderer(sink: VideoSink) {
@@ -384,22 +329,39 @@ class WebRtcRemoteManager(
     }
 
     fun sendControlPacket(packet: RemoteControlPacket): Boolean {
-        val dc = dataChannel ?: return false
-        if (dc.state() != DataChannel.State.OPEN) return false
-        val key = aesKey ?: return false
         val direction = if (isControllerRole) {
             E2eeCryptoEngine.DIR_CONTROLLER_TO_HOST
         } else {
             E2eeCryptoEngine.DIR_HOST_TO_CONTROLLER
         }
         val plain = ControlPacketCodec.encode(packet)
-        val encrypted = cryptoEngine.encryptEnvelope(
-            aesKey = key,
-            plaintext = plain,
-            sequenceNumber = outgoingSeq.getAndIncrement(),
-            direction = direction,
-        )
-        return dc.send(DataChannel.Buffer(ByteBuffer.wrap(encrypted), true))
+        if (packet is RemoteControlPacket.MouseMove) {
+            synchronized(rtSendLock) {
+                val rtDc = realtimeDataChannel
+                val key = aesKey
+                if (rtDc != null && rtDc.state() == DataChannel.State.OPEN && key != null) {
+                    val encrypted = cryptoEngine.encryptEnvelope(
+                        aesKey = key,
+                        plaintext = plain,
+                        sequenceNumber = outgoingRtSeq.getAndIncrement(),
+                        direction = direction,
+                    )
+                    return rtDc.send(DataChannel.Buffer(ByteBuffer.wrap(encrypted), true))
+                }
+            }
+        }
+        synchronized(dcSendLock) {
+            val dc = dataChannel ?: return false
+            if (dc.state() != DataChannel.State.OPEN) return false
+            val key = aesKey ?: return false
+            val encrypted = cryptoEngine.encryptEnvelope(
+                aesKey = key,
+                plaintext = plain,
+                sequenceNumber = outgoingSeq.getAndIncrement(),
+                direction = direction,
+            )
+            return dc.send(DataChannel.Buffer(ByteBuffer.wrap(encrypted), true))
+        }
     }
 
     fun updateMeasuredRtt(rttMs: Int) {
@@ -407,7 +369,13 @@ class WebRtcRemoteManager(
     }
 
     private fun bindDataChannel(channel: DataChannel) {
-        dataChannel = channel
+        val isRealtime = channel.label().endsWith("-rt", ignoreCase = true)
+        if (isRealtime) {
+            realtimeDataChannel = channel
+        } else {
+            dataChannel = channel
+        }
+        val incomingSeqCounter = if (isRealtime) expectedIncomingRtSeq else expectedIncomingSeq
         channel.registerObserver(
             object : DataChannel.Observer {
                 override fun onBufferedAmountChange(previousAmount: Long) = Unit
@@ -427,9 +395,9 @@ class WebRtcRemoteManager(
                             aesKey = key,
                             envelope = bytes,
                             expectedDirection = expectedDir,
-                            minSequenceNumber = expectedIncomingSeq.get(),
+                            minSequenceNumber = incomingSeqCounter.get(),
                         )
-                        expectedIncomingSeq.set(seq + 1L)
+                        incomingSeqCounter.set(seq + 1L)
                         val packet = ControlPacketCodec.decode(plain)
                         callbacks?.onControlPacketReceived(packet)
                     }
@@ -514,10 +482,15 @@ class WebRtcRemoteManager(
     }
 
     fun stopSession() {
-        unregisterHostDisplayListener()
-        activeCaptureWidth = 0
-        activeCaptureHeight = 0
-        AccessibilityBridge.updateCaptureDimensions(0, 0)
+        synchronized(iceQueueLock) {
+            remoteDescriptionSet = false
+            pendingRemoteIceCandidates.clear()
+            localSdpDispatched = false
+            pendingLocalIceCandidates.clear()
+        }
+        hostCaptureHandle?.stopAndDispose()
+        hostCaptureHandle = null
+        HostPlatformBridge.clearCaptureDimensions()
 
         statsJob?.cancel()
         statsJob = null
@@ -526,24 +499,14 @@ class WebRtcRemoteManager(
         runCatching { dataChannel?.close() }
         dataChannel = null
 
+        runCatching { realtimeDataChannel?.unregisterObserver() }
+        runCatching { realtimeDataChannel?.close() }
+        realtimeDataChannel = null
+
         attachedRenderer?.let { renderer ->
             runCatching { remoteVideoTrack?.removeSink(renderer) }
         }
         remoteVideoTrack = null
-
-        runCatching { videoCapturer?.stopCapture() }
-        runCatching { videoCapturer?.dispose() }
-        videoCapturer = null
-
-        runCatching { localVideoTrack?.dispose() }
-        localVideoTrack = null
-        localVideoSender = null
-
-        runCatching { videoSource?.dispose() }
-        videoSource = null
-
-        runCatching { surfaceTextureHelper?.dispose() }
-        surfaceTextureHelper = null
 
         runCatching { peerConnection?.close() }
         runCatching { peerConnection?.dispose() }

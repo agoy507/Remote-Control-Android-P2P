@@ -113,6 +113,23 @@ sealed interface RemoteControlPacket {
     data class HeartbeatPong(
         val echoedEpochMs: Long,
     ) : RemoteControlPacket
+
+    @Serializable
+    @SerialName("cursor_mode")
+    data class CursorMode(
+        val hideInVideo: Boolean,
+    ) : RemoteControlPacket
+
+    @Serializable
+    @SerialName("cursor_shape")
+    data class CursorShape(
+        val visible: Boolean,
+        val width: Int,
+        val height: Int,
+        val hotX: Int,
+        val hotY: Int,
+        val rgbaB64: String,
+    ) : RemoteControlPacket
 }
 
 object ControlPacketCodec {

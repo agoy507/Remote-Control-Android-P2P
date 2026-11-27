@@ -1,6 +1,7 @@
 package com.agoy507.mdremote.network
 
 import android.util.Log
+import com.agoy507.mdremote.model.EphemeralIceConfig
 import com.agoy507.mdremote.model.IceServerConfig
 import com.agoy507.mdremote.model.ServerEndpointConfig
 import com.agoy507.mdremote.model.ServerHealthResult
@@ -15,9 +16,11 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -114,6 +117,34 @@ class SignalingClient(
     private val _iceServers = MutableStateFlow<List<IceServerConfig>>(emptyList())
     val iceServers: StateFlow<List<IceServerConfig>> = _iceServers.asStateFlow()
 
+    private val _iceRefreshTick = MutableStateFlow(0L)
+    @Volatile private var currentIceConfig: EphemeralIceConfig? = null
+
+    fun isIceConfigExpired(): Boolean {
+        val cfg = currentIceConfig ?: return true
+        return cfg.isExpired()
+    }
+
+    fun requestIceRefresh(): Boolean {
+        val ws = webSocket ?: return false
+        if (activeDeviceId.isBlank()) return false
+        val reg = JSONObject()
+            .put("type", "register")
+            .put("deviceId", activeDeviceId)
+            .put("alias", activeAlias)
+        return ws.send(reg.toString())
+    }
+
+    suspend fun ensureFreshIceCredentials(timeoutMs: Long = 2_500L): Boolean {
+        if (!isIceConfigExpired() && _iceServers.value.isNotEmpty()) return true
+        val beforeTick = _iceRefreshTick.value
+        if (!requestIceRefresh()) return false
+        val refreshed = withTimeoutOrNull(timeoutMs) {
+            _iceRefreshTick.first { it > beforeTick }
+        }
+        return refreshed != null
+    }
+
     fun getPeerConnectionIceServers(): List<PeerConnection.IceServer> {
         val configs = _iceServers.value
         val list = configs.map { it.toPeerConnectionIceServer() }
@@ -149,6 +180,7 @@ class SignalingClient(
         manualDisconnect = true
         reconnectJob?.cancel()
         pingJob?.cancel()
+        currentIceConfig = null
         val ws = webSocket
         webSocket = null
         ws?.close(1000, "Client disconnected")
@@ -333,6 +365,9 @@ class SignalingClient(
                 if (webSocket === ws) {
                     val ping = JSONObject().put("type", "ping").put("ts", System.currentTimeMillis())
                     ws.send(ping.toString())
+                    if (isIceConfigExpired()) {
+                        requestIceRefresh()
+                    }
                 }
             }
         }
@@ -348,7 +383,14 @@ class SignalingClient(
             "registered" -> {
                 Log.d(TAG, "Signaling registered successfully! iceServers=${json.optJSONArray("iceServers")?.length() ?: 0}")
                 val parsedIce = parseIceServers(json.optJSONArray("iceServers"), config)
+                val ttlSeconds = json.optInt("ttlSeconds", 3600).coerceAtLeast(120)
+                currentIceConfig = EphemeralIceConfig(
+                    iceServers = parsedIce,
+                    ttlSeconds = ttlSeconds,
+                    receivedAtMs = System.currentTimeMillis(),
+                )
                 _iceServers.value = parsedIce
+                _iceRefreshTick.value++
                 _status.value = SignalingStatus.Registered(parsedIce.size)
                 _events.tryEmit(
                     SignalingEvent.Registered(

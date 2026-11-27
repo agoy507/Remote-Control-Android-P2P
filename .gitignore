@@ -23,4 +23,6 @@ bin/
 obj/
 *.user
 *.suo
+node_modules/
+MDremote-PC.zip
 

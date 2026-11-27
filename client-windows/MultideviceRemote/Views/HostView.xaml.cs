@@ -1,5 +1,6 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using MultideviceRemote.Host;
 using MultideviceRemote.Model;
 using MultideviceRemote.WebRtc;
 using Windows.ApplicationModel.DataTransfer;
@@ -176,6 +177,7 @@ public sealed partial class HostView : UserControl
             QualityComboBox.SelectedItem = match ?? QualityComboBox.Items.FirstOrDefault();
 
             RenderTrustedControllers(settings.TrustedControllers ?? new List<TrustedControllerEntry>());
+            RefreshServiceStatusUi();
         }
         finally
         {
@@ -499,5 +501,76 @@ public sealed partial class HostView : UserControl
         var pkg = new DataPackage();
         pkg.SetText(text);
         Clipboard.SetContent(pkg);
+    }
+
+    private void RefreshServiceStatusUi()
+    {
+        if (!HostServiceControl.HasServiceBinary)
+        {
+            ServiceStatusText.Text = "⚪ Komponen service (MultideviceRemoteService.exe) tidak ditemukan di folder aplikasi.";
+            EnableServiceButton.IsEnabled = false;
+            EnableServiceButton.Content = "Tidak Tersedia";
+            DisableServiceButton.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        EnableServiceButton.IsEnabled = true;
+        var state = HostServiceControl.GetServiceState();
+        switch (state)
+        {
+            case HostServiceState.Running:
+                ServiceStatusText.Text = "🟢 Aktif (Service LocalSystem berjalan — layar & kursor tetap merespon di Lock Screen, UAC, dan jendela Admin).";
+                EnableServiceButton.Content = "Perbarui Service (Admin)";
+                DisableServiceButton.Visibility = Visibility.Visible;
+                break;
+
+            case HostServiceState.Stopped:
+                ServiceStatusText.Text = "🟡 Service terpasang tapi sedang berhenti. Klik Jalankan agar kontrol Lock Screen & UAC aktif.";
+                EnableServiceButton.Content = "Jalankan Service (Admin)";
+                DisableServiceButton.Visibility = Visibility.Visible;
+                break;
+
+            default:
+                ServiceStatusText.Text = "⚪ Belum diaktifkan. Tanpa Windows Service, kursor & capture layar diblokir Windows saat PC berada di Lock Screen atau UAC.";
+                EnableServiceButton.Content = "Aktifkan Kontrol Lock Screen (Admin)";
+                DisableServiceButton.Visibility = Visibility.Collapsed;
+                break;
+        }
+    }
+
+    private async void EnableServiceButton_Click(object sender, RoutedEventArgs e)
+    {
+        await RunServiceUiActionAsync(install: true);
+    }
+
+    private async void DisableServiceButton_Click(object sender, RoutedEventArgs e)
+    {
+        await RunServiceUiActionAsync(install: false);
+    }
+
+    private async Task RunServiceUiActionAsync(bool install)
+    {
+        ErrorBar.IsOpen = false;
+        EnableServiceButton.IsEnabled = false;
+        DisableServiceButton.IsEnabled = false;
+        try
+        {
+            var (ok, message) = await HostServiceControl.RunElevatedServiceActionAsync(install);
+            if (ok)
+            {
+                HostStatusBar.Severity = InfoBarSeverity.Success;
+                HostStatusBar.Message = message;
+            }
+            else
+            {
+                ErrorBar.Message = message;
+                ErrorBar.IsOpen = true;
+            }
+        }
+        finally
+        {
+            DisableServiceButton.IsEnabled = true;
+            RefreshServiceStatusUi();
+        }
     }
 }

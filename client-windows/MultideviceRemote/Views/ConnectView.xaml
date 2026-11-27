@@ -3,94 +3,115 @@
     x:Class="MultideviceRemote.Views.ConnectView"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    MinWidth="400">
+    MinWidth="680">
 
-    <ScrollViewer VerticalScrollBarVisibility="Auto">
-        <StackPanel Padding="32" Spacing="20" MaxWidth="480"
-                    HorizontalAlignment="Center" VerticalAlignment="Center">
+    <Grid Padding="24,8,24,16"
+          MaxWidth="720"
+          HorizontalAlignment="Center"
+          VerticalAlignment="Center"
+          RowSpacing="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
 
-            <!-- Header -->
-            <StackPanel Spacing="4">
-                <TextBlock Text="🖥️ Multidevice Remote"
-                           Style="{StaticResource TitleLargeTextBlockStyle}"/>
-                <TextBlock Text="PC Controller — Hubungkan ke perangkat Android"
-                           Style="{StaticResource BodyTextBlockStyle}"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-            </StackPanel>
-
-            <!-- Device ID saya -->
-            <StackPanel Spacing="4">
-                <TextBlock Text="Device ID Saya" Style="{StaticResource CaptionTextBlockStyle}"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                <TextBox x:Name="MyDeviceIdBox"
-                         PlaceholderText="Contoh: 482-910-374"
-                         IsReadOnly="False"/>
-            </StackPanel>
-
-            <!-- Target Device ID (Android Host) -->
-            <StackPanel Spacing="4">
-                <TextBlock Text="Device ID Target (Android Host)"
-                           Style="{StaticResource CaptionTextBlockStyle}"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                <TextBox x:Name="TargetDeviceIdBox"
-                         PlaceholderText="Contoh: 482-910-374"/>
-            </StackPanel>
-
-            <!-- Target Session Password -->
-            <StackPanel Spacing="4">
-                <TextBlock Text="Kata Sandi Sesi Target"
-                           Style="{StaticResource CaptionTextBlockStyle}"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                <PasswordBox x:Name="TargetPasswordBox"
-                             PlaceholderText="Masukkan kata sandi sesi host"/>
-                <CheckBox x:Name="RememberPasswordCheckBox"
-                          Content="Simpan kata sandi untuk perangkat ini"
-                          IsChecked="True"/>
-            </StackPanel>
-
-            <!-- Ekspansi: Pengaturan Server -->
-            <Expander Header="⚙️ Pengaturan Server" HorizontalAlignment="Stretch">
-                <StackPanel Spacing="12" Padding="0,8,0,0">
-                    <StackPanel Spacing="4">
-                        <TextBlock Text="URL Signaling Server"
-                                   Style="{StaticResource CaptionTextBlockStyle}"/>
-                        <TextBox x:Name="SignalingUrlBox"
-                                 Text="wss://remote.agoy507.my.id/ws"/>
-                    </StackPanel>
-
-                    <StackPanel Spacing="4">
-                        <TextBlock Text="Token Otorisasi (SERVER_API_TOKEN)"
-                                   Style="{StaticResource CaptionTextBlockStyle}"/>
-                        <PasswordBox x:Name="ApiTokenBox"
-                                     PlaceholderText="Isi token dari server (wajib jika diaktifkan)"/>
-                        <TextBlock Text="Token dikirim sebagai ?token=... di URL WebSocket."
-                                   Style="{StaticResource CaptionTextBlockStyle}"
-                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                   TextWrapping="Wrap"/>
-                    </StackPanel>
-                </StackPanel>
-            </Expander>
-
-            <!-- Error info -->
-            <InfoBar x:Name="ErrorBar"
-                     IsOpen="False"
-                     Severity="Error"
-                     IsClosable="True"/>
-
-            <!-- Status info (connecting progress) -->
-            <InfoBar x:Name="StatusBar"
-                     IsOpen="False"
-                     Severity="Informational"
-                     IsClosable="False"/>
-
-            <!-- Tombol Connect -->
-            <Button x:Name="ConnectButton"
-                    Content="Hubungkan"
-                    Style="{StaticResource AccentButtonStyle}"
-                    HorizontalAlignment="Stretch"
-                    Height="44"
-                    Click="ConnectButton_Click"/>
-
+        <!-- Header -->
+        <StackPanel Grid.Row="0" Spacing="2">
+            <TextBlock Text="🎮 Kendalikan Perangkat"
+                       Style="{StaticResource TitleLargeTextBlockStyle}"/>
+            <TextBlock Text="PC Controller — Hubungkan ke perangkat Android atau PC target"
+                       Style="{StaticResource BodyTextBlockStyle}"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
         </StackPanel>
-    </ScrollViewer>
+
+        <!-- Form Koneksi Utama (2 Kolom) -->
+        <Border Grid.Row="1"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1"
+                CornerRadius="8"
+                Padding="16">
+            <Grid ColumnSpacing="16" RowSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <StackPanel Grid.Row="0" Grid.Column="0" Spacing="4">
+                    <TextBlock Text="Device ID Saya"
+                               Style="{StaticResource CaptionTextBlockStyle}"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    <TextBox x:Name="MyDeviceIdBox"
+                             PlaceholderText="Contoh: 482-910-374"
+                             IsReadOnly="False"/>
+                </StackPanel>
+
+                <StackPanel Grid.Row="0" Grid.Column="1" Spacing="4">
+                    <TextBlock Text="Device ID Target (Android / PC Host)"
+                               Style="{StaticResource CaptionTextBlockStyle}"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    <TextBox x:Name="TargetDeviceIdBox"
+                             PlaceholderText="Contoh: 482-910-374"/>
+                </StackPanel>
+
+                <StackPanel Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2" Spacing="4">
+                    <TextBlock Text="Kata Sandi Sesi Target"
+                               Style="{StaticResource CaptionTextBlockStyle}"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    <PasswordBox x:Name="TargetPasswordBox"
+                                 PlaceholderText="Masukkan kata sandi sesi host"/>
+                    <CheckBox x:Name="RememberPasswordCheckBox"
+                              Content="Simpan kata sandi untuk perangkat ini"
+                              MinHeight="28"
+                              IsChecked="True"/>
+                </StackPanel>
+
+                <StackPanel Grid.Row="2" Grid.Column="0" Spacing="4">
+                    <TextBlock Text="URL Signaling Server"
+                               Style="{StaticResource CaptionTextBlockStyle}"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    <TextBox x:Name="SignalingUrlBox"
+                             Text="wss://remote.agoy507.my.id/ws"/>
+                </StackPanel>
+
+                <StackPanel Grid.Row="2" Grid.Column="1" Spacing="4">
+                    <TextBlock Text="Token Otorisasi (SERVER_API_TOKEN)"
+                               Style="{StaticResource CaptionTextBlockStyle}"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    <PasswordBox x:Name="ApiTokenBox"
+                                 PlaceholderText="Opsional (bila server mewajibkan token)"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Error & Status info -->
+        <InfoBar Grid.Row="2"
+                 x:Name="ErrorBar"
+                 IsOpen="False"
+                 Severity="Error"
+                 IsClosable="True"/>
+
+        <InfoBar Grid.Row="3"
+                 x:Name="StatusBar"
+                 IsOpen="False"
+                 Severity="Informational"
+                 IsClosable="False"/>
+
+        <!-- Tombol Connect -->
+        <Button Grid.Row="4"
+                x:Name="ConnectButton"
+                Content="Hubungkan"
+                Style="{StaticResource AccentButtonStyle}"
+                HorizontalAlignment="Stretch"
+                Height="42"
+                Click="ConnectButton_Click"/>
+    </Grid>
 </UserControl>

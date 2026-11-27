@@ -70,6 +70,21 @@ sudo firewall-cmd --reload
 | **STUN & TURN Server** | `turn.agoy507.my.id:3478` | Dinegosiasikan **otomatis** oleh signaling saat registrasi |
 | **TURN Username & Password** | **Ephemeral HMAC-SHA1** | Dibuat otomatis per sesi (TTL 1 jam). Client **tidak** menyimpan password statis! |
 
+## Antigravity Mobile Remote Relay (`/ag/*`)
+
+Container `vps-signaling-1` kini juga menampung module **Antigravity Relay** pada path `/ag/*` di domain yang sama (`remote.agoy507.my.id`):
+
+| Endpoint | Fungsi | Autentikasi |
+|---|---|---|
+| `GET /ag/health` | Status relay & jumlah PC Bridge aktif | Publik |
+| `GET /ag/status` | Detail bridge online & jumlah sesi | Header `X-Ag-Bridge-Secret` atau `X-Relay-Key` |
+| `WS /ag/tunnel` | Outbound WebSocket tunnel dari PC `antigravity_bridge.exe` | Header `X-Ag-Bridge-Secret` |
+| `ANY /ag/api/v1/*` | Reverse proxy REST API ke PC Bridge default | `POST /auth/pair` (rate-limited) atau `Bearer` token |
+| `ANY /ag/b/:id/api/v1/*` | Reverse proxy REST API ke PC Bridge bernama `:id` | Sama seperti di atas |
+| `WS /ag/ws/events` | Streaming WebSocket realtime untuk APK Android | Query `?token=<session_token>` |
+
+Aktifkan dengan mengisi `AG_BRIDGE_SECRET` (`openssl rand -hex 32`) di file `.env` server lalu jalankan `docker compose up -d --build`. Endpoint localhost sensitif (`/api/v1/auth/pin*` dan `/api/v1/system/console/toggle`) otomatis diblokir (`403`) di sisi relay publik.
+
 ## Keamanan
 
 - **Signaling Private**: Tidak terekspos langsung ke IP publik — hanya dapat diakses melalui Cloudflare Tunnel (TLS termination di edge Cloudflare).

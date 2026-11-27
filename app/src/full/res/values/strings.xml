@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Multidevice Remote</string>
+    <string name="accessibility_service_description">Mengizinkan KendaliP2P meneruskan gestur sentuh, geser, gulir, dan tombol navigasi sistem jarak jauh setelah Anda memulai sesi terenkripsi.</string>
+    <string name="notification_channel_host">Sesi Berbagi Layar Host</string>
+    <string name="notification_channel_host_desc">Menampilkan status aktif saat perangkat dibagikan dan dikendalikan jarak jauh.</string>
+    <string name="notification_host_title">Mode Host Multidevice Remote Aktif</string>
+    <string name="notification_host_waiting">Menunggu koneksi terenkripsi E2EE…</string>
+    <string name="notification_host_connected">Terhubung E2EE AES-256-GCM dengan pengendali</string>
+    <string name="action_stop_host">Hentikan Sesi</string>
+
+    <string name="notification_channel_standby">Layanan Latar Belakang Multidevice Remote</string>
+    <string name="notification_channel_standby_desc">Menjaga koneksi signaling tetap aktif di latar belakang agar selalu siap terhubung.</string>
+    <string name="notification_standby_title">Multidevice Remote</string>
+    <string name="notification_standby_online">Terhubung • Siap menerima koneksi</string>
+    <string name="notification_standby_connecting">Menghubungkan ke signaling server…</string>
+    <string name="notification_standby_offline">Terputus • Menghubungkan ulang…</string>
+    <string name="action_close_app">Tutup</string>
+</resources>

@@ -8,6 +8,8 @@ import com.agoy507.mdremote.model.ControllerSessionState
 import com.agoy507.mdremote.model.DeviceIdentity
 import com.agoy507.mdremote.model.HostStatus
 import com.agoy507.mdremote.model.IncomingConnectionRequest
+import com.agoy507.mdremote.model.RemoteControlPacket
+import com.agoy507.mdremote.model.RemoteCursorSprite
 import com.agoy507.mdremote.model.RemoteMouseAction
 import com.agoy507.mdremote.model.RemoteMouseButton
 import com.agoy507.mdremote.model.RemoteSystemAction
@@ -16,7 +18,7 @@ import com.agoy507.mdremote.model.ServerHealthResult
 import com.agoy507.mdremote.model.SignalingStatus
 import com.agoy507.mdremote.model.StreamQualityPreset
 import com.agoy507.mdremote.model.TrustedDeviceEntry
-import com.agoy507.mdremote.service.AccessibilityBridge
+import com.agoy507.mdremote.platform.HostPlatformBridge
 import com.agoy507.mdremote.service.RemoteSessionCoordinator
 import com.agoy507.mdremote.webrtc.WebRtcRemoteManager
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -63,9 +65,10 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     val hostStatus: StateFlow<HostStatus> = coordinator.hostStatus
     val incomingRequest: StateFlow<IncomingConnectionRequest?> = coordinator.incomingRequest
     val controllerState: StateFlow<ControllerSessionState> = coordinator.controllerState
+    val cursorSprite: StateFlow<RemoteCursorSprite?> = coordinator.cursorSprite
 
     private val _accessibilityEnabled = MutableStateFlow(
-        AccessibilityBridge.isAccessibilityEnabledInSettings(application),
+        HostPlatformBridge.isAccessibilityEnabledInSettings(application),
     )
     val accessibilityEnabled: StateFlow<Boolean> = _accessibilityEnabled.asStateFlow()
 
@@ -80,15 +83,15 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
             prefs.ensureInitialized()
         }
         viewModelScope.launch {
-            AccessibilityBridge.isConnected.collect { connected ->
+            HostPlatformBridge.isAccessibilityConnected.collect { connected ->
                 _accessibilityEnabled.value =
-                    connected || AccessibilityBridge.isAccessibilityEnabledInSettings(getApplication())
+                    connected || HostPlatformBridge.isAccessibilityEnabledInSettings(getApplication())
             }
         }
     }
 
     fun refreshAccessibilityStatus() {
-        _accessibilityEnabled.value = AccessibilityBridge.isAccessibilityEnabledInSettings(getApplication())
+        _accessibilityEnabled.value = HostPlatformBridge.isAccessibilityEnabledInSettings(getApplication())
     }
 
     fun regenerateSessionPassword() {
@@ -154,6 +157,10 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
 
     fun sendMouseMove(xNorm: Float, yNorm: Float) {
         coordinator.sendMouseMove(xNorm, yNorm)
+    }
+
+    fun sendCursorMode(hideInVideo: Boolean) {
+        coordinator.sendCursorMode(hideInVideo)
     }
 
     fun sendMouseButton(

@@ -45,10 +45,9 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.agoy507.mdremote.model.ControllerSessionState
+import com.agoy507.mdremote.platform.HostPlatformBridge
 import com.agoy507.mdremote.ui.RemoteViewModel
-import com.agoy507.mdremote.ui.components.IncomingApprovalDialog
 import com.agoy507.mdremote.ui.navigation.AppRoute
-import com.agoy507.mdremote.ui.screens.BerandaScreen
 import com.agoy507.mdremote.ui.screens.KanvasRemoteScreen
 import com.agoy507.mdremote.ui.screens.KendaliScreen
 import com.agoy507.mdremote.ui.screens.ServerConfigScreen
@@ -100,6 +99,7 @@ fun KendaliP2PApp(
     val requireVisualApproval by viewModel.requireVisualApproval.collectAsStateWithLifecycle()
     val allowTouchControl by viewModel.allowTouchControl.collectAsStateWithLifecycle()
     val qualityPreset by viewModel.qualityPreset.collectAsStateWithLifecycle()
+    val cursorSprite by viewModel.cursorSprite.collectAsStateWithLifecycle()
     val serverHealthResult by viewModel.serverHealthResult.collectAsStateWithLifecycle()
     val isCheckingServer by viewModel.isCheckingServer.collectAsStateWithLifecycle()
 
@@ -117,29 +117,37 @@ fun KendaliP2PApp(
     }
 
     val navItems = remember {
-        listOf(
-            TopLevelNavItem(
-                route = AppRoute.Beranda,
-                labelRes = R.string.nav_beranda,
-                selectedIcon = Icons.Filled.ScreenShare,
-                unselectedIcon = Icons.Outlined.ScreenShare,
-                testTag = "nav_tab_beranda",
-            ),
-            TopLevelNavItem(
-                route = AppRoute.Kendali,
-                labelRes = R.string.nav_kendali,
-                selectedIcon = Icons.Filled.CastConnected,
-                unselectedIcon = Icons.Outlined.CastConnected,
-                testTag = "nav_tab_kendali",
-            ),
-            TopLevelNavItem(
-                route = AppRoute.ServerConfig,
-                labelRes = R.string.nav_server,
-                selectedIcon = Icons.Filled.Dns,
-                unselectedIcon = Icons.Outlined.Dns,
-                testTag = "nav_tab_server",
-            ),
-        )
+        buildList {
+            if (!HostPlatformBridge.IS_CONTROLLER_ONLY) {
+                add(
+                    TopLevelNavItem(
+                        route = AppRoute.Beranda,
+                        labelRes = R.string.nav_beranda,
+                        selectedIcon = Icons.Filled.ScreenShare,
+                        unselectedIcon = Icons.Outlined.ScreenShare,
+                        testTag = "nav_tab_beranda",
+                    ),
+                )
+            }
+            add(
+                TopLevelNavItem(
+                    route = AppRoute.Kendali,
+                    labelRes = R.string.nav_kendali,
+                    selectedIcon = Icons.Filled.CastConnected,
+                    unselectedIcon = Icons.Outlined.CastConnected,
+                    testTag = "nav_tab_kendali",
+                ),
+            )
+            add(
+                TopLevelNavItem(
+                    route = AppRoute.ServerConfig,
+                    labelRes = R.string.nav_server,
+                    selectedIcon = Icons.Filled.Dns,
+                    unselectedIcon = Icons.Outlined.Dns,
+                    testTag = "nav_tab_server",
+                ),
+            )
+        }
     }
 
     fun navigateTopLevel(route: AppRoute) {
@@ -214,29 +222,31 @@ fun KendaliP2PApp(
 
                 NavHost(
                     navController = navController,
-                    startDestination = AppRoute.Beranda,
+                    startDestination = if (HostPlatformBridge.IS_CONTROLLER_ONLY) AppRoute.Kendali else AppRoute.Beranda,
                     modifier = Modifier.weight(1f),
                 ) {
-                    composable<AppRoute.Beranda> {
-                        BerandaScreen(
-                            identity = identity,
-                            signalingStatus = signalingStatus,
-                            hostStatus = hostStatus,
-                            accessibilityEnabled = accessibilityEnabled,
-                            requireVisualApproval = requireVisualApproval,
-                            allowTouchControl = allowTouchControl,
-                            trustedControllers = trustedControllers,
-                            snackbarHostState = snackbarHostState,
-                            onRefreshPermissions = viewModel::refreshAccessibilityStatus,
-                            onNavigateToServer = { navigateTopLevel(AppRoute.ServerConfig) },
-                            onRegeneratePassword = viewModel::regenerateSessionPassword,
-                            onUpdateCustomPassword = viewModel::updateSessionPassword,
-                            onToggleVisualApproval = viewModel::setRequireVisualApproval,
-                            onToggleAllowTouchControl = viewModel::setAllowTouchControl,
-                            onRemoveTrustedController = viewModel::removeTrustedController,
-                            onStartHostWithProjection = viewModel::startHostMode,
-                            onStopHost = viewModel::stopHostMode,
-                        )
+                    if (!HostPlatformBridge.IS_CONTROLLER_ONLY) {
+                        composable<AppRoute.Beranda> {
+                            HostPlatformBridge.RenderHostTab(
+                                identity = identity,
+                                signalingStatus = signalingStatus,
+                                hostStatus = hostStatus,
+                                accessibilityEnabled = accessibilityEnabled,
+                                requireVisualApproval = requireVisualApproval,
+                                allowTouchControl = allowTouchControl,
+                                trustedControllers = trustedControllers,
+                                snackbarHostState = snackbarHostState,
+                                onRefreshPermissions = viewModel::refreshAccessibilityStatus,
+                                onNavigateToServer = { navigateTopLevel(AppRoute.ServerConfig) },
+                                onRegeneratePassword = viewModel::regenerateSessionPassword,
+                                onUpdateCustomPassword = viewModel::updateSessionPassword,
+                                onToggleVisualApproval = viewModel::setRequireVisualApproval,
+                                onToggleAllowTouchControl = viewModel::setAllowTouchControl,
+                                onRemoveTrustedController = viewModel::removeTrustedController,
+                                onStartHostWithProjection = viewModel::startHostMode,
+                                onStopHost = viewModel::stopHostMode,
+                            )
+                        }
                     }
                     composable<AppRoute.Kendali> {
                         KendaliScreen(
@@ -268,10 +278,12 @@ fun KendaliP2PApp(
                                 targetAlias = active.targetAlias,
                                 telemetry = active.telemetry,
                                 currentQuality = qualityPreset,
+                                cursorSprite = cursorSprite,
                                 webRtcManager = viewModel.webRtcManager,
                                 onSendTap = viewModel::sendTouchTap,
                                 onSendSwipe = viewModel::sendTouchSwipe,
                                 onSendMouseMove = viewModel::sendMouseMove,
+                                onSetCursorMode = viewModel::sendCursorMode,
                                 onSendMouseButton = viewModel::sendMouseButton,
                                 onSendMouseScroll = viewModel::sendMouseScroll,
                                 onSendKeyEvent = viewModel::sendKeyEvent,
@@ -287,11 +299,13 @@ fun KendaliP2PApp(
         }
     }
 
-    incomingRequest?.let { req ->
-        IncomingApprovalDialog(
-            request = req,
-            onApprove = viewModel::approveIncomingConnection,
-            onReject = viewModel::rejectIncomingConnection,
-        )
+    if (!HostPlatformBridge.IS_CONTROLLER_ONLY) {
+        incomingRequest?.let { req ->
+            HostPlatformBridge.RenderIncomingApprovalDialog(
+                request = req,
+                onApprove = viewModel::approveIncomingConnection,
+                onReject = viewModel::rejectIncomingConnection,
+            )
+        }
     }
 }

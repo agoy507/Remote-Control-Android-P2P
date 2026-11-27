@@ -17,12 +17,12 @@ public sealed class VideoFrameRenderer : IDisposable
 {
     private readonly SwapChainPanel _panel;
     private readonly ILogger<VideoFrameRenderer> _logger;
-    private readonly DispatcherQueue _dispatcherQueue;
+    private readonly DispatcherQueue? _dispatcherQueue;
 
     private WriteableBitmap? _bitmap;
     private Image? _imageElement;
     private bool _disposed;
-    private bool _isRenderingFrame;
+    private int _isRenderingFrame;
 
     private int _lastWidth;
     private int _lastHeight;
@@ -33,8 +33,7 @@ public sealed class VideoFrameRenderer : IDisposable
     {
         _panel = panel;
         _logger = App.LoggerFactory.CreateLogger<VideoFrameRenderer>();
-        _dispatcherQueue = DispatcherQueue.GetForCurrentThread()
-            ?? DispatcherQueue.GetForCurrentThread();
+        _dispatcherQueue = panel.DispatcherQueue ?? DispatcherQueue.GetForCurrentThread();
     }
 
     /// <summary>
@@ -45,13 +44,28 @@ public sealed class VideoFrameRenderer : IDisposable
         if (_disposed || sample == null || sample.Length == 0 || width <= 0 || height <= 0) return;
 
         // Skip frame jika UI thread masih sibuk merender frame sebelumnya (frame dropping for smooth realtime)
-        if (_isRenderingFrame) return;
+        if (Interlocked.CompareExchange(ref _isRenderingFrame, 1, 0) != 0) return;
 
-        // Konversi sampel ke format BGRA8 (WinUI WriteableBitmap native format)
-        byte[] bgraData = ConvertToBgra8(sample, width, height, stride, pixelFormat);
+        var dq = _dispatcherQueue;
+        if (dq == null)
+        {
+            Interlocked.Exchange(ref _isRenderingFrame, 0);
+            return;
+        }
 
-        _isRenderingFrame = true;
-        _dispatcherQueue?.TryEnqueue(() =>
+        byte[] bgraData;
+        try
+        {
+            // Konversi sampel ke format BGRA8 (WinUI WriteableBitmap native format)
+            bgraData = ConvertToBgra8(sample, width, height, stride, pixelFormat);
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _isRenderingFrame, 0);
+            throw;
+        }
+
+        bool queued = dq.TryEnqueue(() =>
         {
             try
             {
@@ -79,9 +93,14 @@ public sealed class VideoFrameRenderer : IDisposable
             }
             finally
             {
-                _isRenderingFrame = false;
+                Interlocked.Exchange(ref _isRenderingFrame, 0);
             }
         });
+
+        if (!queued)
+        {
+            Interlocked.Exchange(ref _isRenderingFrame, 0);
+        }
     }
 
     private void SetupBitmap(int width, int height)

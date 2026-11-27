@@ -2,6 +2,8 @@ package com.agoy507.mdremote
 
 import com.agoy507.mdremote.crypto.E2eeCryptoEngine
 import com.agoy507.mdremote.model.ControlPacketCodec
+import com.agoy507.mdremote.model.EphemeralIceConfig
+import com.agoy507.mdremote.model.IceServerConfig
 import com.agoy507.mdremote.model.RemoteControlPacket
 import com.agoy507.mdremote.model.RemoteMouseAction
 import com.agoy507.mdremote.model.RemoteMouseButton
@@ -142,6 +144,8 @@ class E2eeCryptoAndProtocolTest {
             RemoteControlPacket.QualityChange(StreamQualityPreset.BALANCED),
             RemoteControlPacket.HeartbeatPing(1700000000L),
             RemoteControlPacket.HeartbeatPong(1700000000L),
+            RemoteControlPacket.CursorMode(hideInVideo = true),
+            RemoteControlPacket.CursorShape(visible = true, width = 32, height = 32, hotX = 0, hotY = 0, rgbaB64 = "AAAA"),
         )
         for (pkt in packets) {
             val encoded = ControlPacketCodec.encode(pkt)
@@ -162,5 +166,35 @@ class E2eeCryptoAndProtocolTest {
         assertTrue(btnJson.contains("\"kind\":\"mouse_btn\""))
         assertTrue(scrollJson.contains("\"kind\":\"scroll\""))
         assertTrue(keyJson.contains("\"kind\":\"key\""))
+    }
+
+    @Test
+    fun `ephemeral ice config detects expiry with 60s safety window`() {
+        val now = System.currentTimeMillis()
+        val dummyServers = listOf(IceServerConfig(urls = listOf("turn:turn.example.com:3478")))
+
+        val fresh = EphemeralIceConfig(iceServers = dummyServers, ttlSeconds = 3600, receivedAtMs = now)
+        assertFalse(fresh.isExpired())
+
+        val stillValid = EphemeralIceConfig(
+            iceServers = dummyServers,
+            ttlSeconds = 3600,
+            receivedAtMs = now - 3_530_000L, // 70 detik tersisa (> 60s buffer)
+        )
+        assertFalse(stillValid.isExpired())
+
+        val nearExpiry = EphemeralIceConfig(
+            iceServers = dummyServers,
+            ttlSeconds = 3600,
+            receivedAtMs = now - 3_550_000L, // 50 detik tersisa (< 60s buffer)
+        )
+        assertTrue(nearExpiry.isExpired())
+
+        val expired = EphemeralIceConfig(
+            iceServers = dummyServers,
+            ttlSeconds = 3600,
+            receivedAtMs = now - 3_700_000L,
+        )
+        assertTrue(expired.isExpired())
     }
 }

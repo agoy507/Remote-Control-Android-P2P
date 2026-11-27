@@ -8,6 +8,16 @@
         respond "OK" 200
     }
 
+    # Antigravity Mobile Remote Relay — proxy HTTP & WebSocket ke container signaling internal
+    handle /ag/* {
+        reverse_proxy signaling:8080 {
+            flush_interval -1
+            header_up Host {host}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-For {remote_host}
+        }
+    }
+
     # WebSocket signaling — proxy ke container signaling internal
     # FIX: gunakan @websocket matcher agar upgrade header diteruskan dengan benar
     @websocket {

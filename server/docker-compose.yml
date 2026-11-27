@@ -35,6 +35,10 @@ services:
       SERVER_API_TOKEN: "${SERVER_API_TOKEN:-}"
       MAX_AUTH_FAILURES: "5"
       AUTH_WINDOW_MS: "60000"
+      AG_BRIDGE_SECRET: "${AG_BRIDGE_SECRET:-}"
+      AG_RELAY_KEY: "${AG_RELAY_KEY:-}"
+      AG_DEFAULT_BRIDGE_ID: "${AG_DEFAULT_BRIDGE_ID:-default}"
+      AG_HTTP_TIMEOUT_MS: "${AG_HTTP_TIMEOUT_MS:-65000}"
     depends_on:
       - coturn
     networks:

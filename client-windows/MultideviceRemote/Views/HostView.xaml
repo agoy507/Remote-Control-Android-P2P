@@ -3,30 +3,41 @@
     x:Class="MultideviceRemote.Views.HostView"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    MinWidth="400">
+    MinWidth="760">
 
-    <ScrollViewer VerticalScrollBarVisibility="Auto">
-        <StackPanel Padding="32,16,32,32" Spacing="16" MaxWidth="520"
-                    HorizontalAlignment="Center" VerticalAlignment="Top">
+    <Grid Padding="24,8,24,16"
+          MaxWidth="920"
+          HorizontalAlignment="Center"
+          VerticalAlignment="Center"
+          ColumnSpacing="16"
+          RowSpacing="10">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
 
-            <!-- Header -->
-            <StackPanel Spacing="4">
-                <TextBlock Text="🖥️ Mode Host (Target)"
-                           Style="{StaticResource TitleLargeTextBlockStyle}"/>
-                <TextBlock Text="Izinkan HP Android atau PC lain mengendalikan PC ini"
-                           Style="{StaticResource BodyTextBlockStyle}"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                           TextWrapping="Wrap"/>
-            </StackPanel>
+        <!-- Header -->
+        <StackPanel Grid.Row="0" Grid.Column="0" Grid.ColumnSpan="2" Spacing="2">
+            <TextBlock Text="🖥️ Mode Host (Target)"
+                       Style="{StaticResource TitleLargeTextBlockStyle}"/>
+            <TextBlock Text="Izinkan HP Android atau PC lain mengendalikan PC ini"
+                       Style="{StaticResource BodyTextBlockStyle}"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+        </StackPanel>
 
+        <!-- Kolom Kiri: Identitas PC, Kontrol Lock Screen, Status & Tombol Utama -->
+        <StackPanel Grid.Row="1" Grid.Column="0" Spacing="10">
             <!-- Kartu Identitas PC -->
             <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                     BorderThickness="1"
                     CornerRadius="8"
-                    Padding="16">
-                <StackPanel Spacing="12">
-                    <!-- Device ID PC -->
+                    Padding="12">
+                <StackPanel Spacing="8">
                     <StackPanel Spacing="4">
                         <TextBlock Text="Device ID PC Ini"
                                    Style="{StaticResource CaptionTextBlockStyle}"
@@ -46,7 +57,6 @@
                         </Grid>
                     </StackPanel>
 
-                    <!-- Kata Sandi Sesi Host -->
                     <StackPanel Spacing="4">
                         <TextBlock Text="Kata Sandi Sesi Host"
                                    Style="{StaticResource CaptionTextBlockStyle}"
@@ -73,79 +83,40 @@
                         </Grid>
                         <CheckBox x:Name="ShowPasswordCheckBox"
                                   Content="Tampilkan kata sandi"
+                                  MinHeight="28"
                                   Checked="ShowPasswordCheckBox_Changed"
                                   Unchecked="ShowPasswordCheckBox_Changed"/>
                     </StackPanel>
                 </StackPanel>
             </Border>
 
-            <!-- Pengaturan Host -->
-            <StackPanel Spacing="12">
-                <ToggleSwitch x:Name="RequireApprovalSwitch"
-                              Header="Minta konfirmasi untuk perangkat baru"
-                              OnContent="Aktif"
-                              OffContent="Otomatis terima"
-                              Toggled="HostOption_Changed"/>
-
-                <ToggleSwitch x:Name="AllowInputSwitch"
-                              Header="Izinkan kontrol mouse &amp; keyboard"
-                              OnContent="Aktif"
-                              OffContent="Hanya lihat layar"
-                              Toggled="HostOption_Changed"/>
-
-                <ToggleSwitch x:Name="AutoStartHostSwitch"
-                              Header="Aktifkan Mode Host otomatis saat aplikasi dibuka"
-                              OnContent="Aktif"
-                              OffContent="Manual"
-                              Toggled="HostOption_Changed"/>
-
-                <ToggleSwitch x:Name="MinimizeToTraySwitch"
-                              Header="Minimize &amp; tutup ke System Tray"
-                              OnContent="Aktif (jalan di latar belakang)"
-                              OffContent="Nonaktif"
-                              Toggled="HostOption_Changed"/>
-
-                <ToggleSwitch x:Name="AutoMinimizeHostSwitch"
-                              Header="Sembunyikan ke tray otomatis saat aplikasi dibuka"
-                              OnContent="Aktif"
-                              OffContent="Tetap tampil"
-                              Toggled="HostOption_Changed"/>
-
-                <StackPanel Spacing="4">
-                    <TextBlock Text="Kualitas Stream"
+            <!-- Kontrol Lock Screen & UAC (Windows Service) -->
+            <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="12">
+                <StackPanel Spacing="6">
+                    <TextBlock Text="🛡️ Kontrol Lock Screen &amp; UAC (Windows Service)"
+                               Style="{StaticResource BodyStrongTextBlockStyle}"/>
+                    <TextBlock x:Name="ServiceStatusText"
+                               Text="Memeriksa status Windows Service…"
                                Style="{StaticResource CaptionTextBlockStyle}"
-                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                    <ComboBox x:Name="QualityComboBox"
-                              HorizontalAlignment="Stretch"
-                              SelectionChanged="QualityComboBox_SelectionChanged">
-                        <ComboBoxItem Content="Tajam Full HD (1080p • 24 FPS • 5.5 Mbps)" Tag="SHARP_HD"/>
-                        <ComboBoxItem Content="Seimbang Full HD (1080p • 24 FPS • 4.5 Mbps)" Tag="BALANCED"/>
-                        <ComboBoxItem Content="Latensi Ultra (1080p • 30 FPS)" Tag="ULTRA_LOW_LATENCY"/>
-                        <ComboBoxItem Content="Hemat Data (720p • 15 FPS)" Tag="DATA_SAVER"/>
-                    </ComboBox>
-                </StackPanel>
-
-                <!-- Pengaturan Server -->
-                <Expander Header="⚙️ Pengaturan Server" HorizontalAlignment="Stretch">
-                    <StackPanel Spacing="12" Padding="0,8,0,0">
-                        <StackPanel Spacing="4">
-                            <TextBlock Text="URL Signaling Server"
-                                       Style="{StaticResource CaptionTextBlockStyle}"/>
-                            <TextBox x:Name="SignalingUrlBox"
-                                     Text="wss://remote.agoy507.my.id/ws"/>
-                        </StackPanel>
-
-                        <StackPanel Spacing="4">
-                            <TextBlock Text="Token Otorisasi (SERVER_API_TOKEN)"
-                                       Style="{StaticResource CaptionTextBlockStyle}"/>
-                            <PasswordBox x:Name="ApiTokenBox"
-                                         PlaceholderText="Isi token dari server (jika diaktifkan)"/>
-                        </StackPanel>
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                               TextWrapping="Wrap"/>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button x:Name="EnableServiceButton"
+                                Content="Aktifkan (Admin)"
+                                Click="EnableServiceButton_Click"/>
+                        <Button x:Name="DisableServiceButton"
+                                Content="Nonaktifkan"
+                                Visibility="Collapsed"
+                                Click="DisableServiceButton_Click"/>
                     </StackPanel>
-                </Expander>
-            </StackPanel>
+                </StackPanel>
+            </Border>
 
-            <!-- Status Host & Error -->
+            <!-- Status & Error -->
             <InfoBar x:Name="ErrorBar"
                      IsOpen="False"
                      Severity="Error"
@@ -164,7 +135,7 @@
                         Content="Aktifkan Mode Host"
                         Style="{StaticResource AccentButtonStyle}"
                         HorizontalAlignment="Stretch"
-                        Height="44"
+                        Height="40"
                         Click="ToggleHostButton_Click"/>
 
                 <Button x:Name="DisconnectPeerButton"
@@ -173,18 +144,159 @@
                         Visibility="Collapsed"
                         Click="DisconnectPeerButton_Click"/>
             </StackPanel>
+        </StackPanel>
+
+        <!-- Kolom Kanan: Opsi Host, Kualitas, Server & Perangkat Terpercaya -->
+        <StackPanel Grid.Row="1" Grid.Column="1" Spacing="10">
+            <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="12">
+                <StackPanel Spacing="6">
+                    <TextBlock Text="⚙️ Pengaturan Host"
+                               Style="{StaticResource BodyStrongTextBlockStyle}"/>
+
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="Minta konfirmasi perangkat baru"
+                                   VerticalAlignment="Center"
+                                   TextWrapping="Wrap"/>
+                        <ToggleSwitch x:Name="RequireApprovalSwitch"
+                                      Grid.Column="1"
+                                      MinWidth="0"
+                                      OnContent=""
+                                      OffContent=""
+                                      VerticalAlignment="Center"
+                                      Toggled="HostOption_Changed"/>
+                    </Grid>
+
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="Izinkan kontrol mouse &amp; keyboard"
+                                   VerticalAlignment="Center"
+                                   TextWrapping="Wrap"/>
+                        <ToggleSwitch x:Name="AllowInputSwitch"
+                                      Grid.Column="1"
+                                      MinWidth="0"
+                                      OnContent=""
+                                      OffContent=""
+                                      VerticalAlignment="Center"
+                                      Toggled="HostOption_Changed"/>
+                    </Grid>
+
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="Aktifkan Host otomatis saat dibuka"
+                                   VerticalAlignment="Center"
+                                   TextWrapping="Wrap"/>
+                        <ToggleSwitch x:Name="AutoStartHostSwitch"
+                                      Grid.Column="1"
+                                      MinWidth="0"
+                                      OnContent=""
+                                      OffContent=""
+                                      VerticalAlignment="Center"
+                                      Toggled="HostOption_Changed"/>
+                    </Grid>
+
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="Minimize &amp; tutup ke System Tray"
+                                   VerticalAlignment="Center"
+                                   TextWrapping="Wrap"/>
+                        <ToggleSwitch x:Name="MinimizeToTraySwitch"
+                                      Grid.Column="1"
+                                      MinWidth="0"
+                                      OnContent=""
+                                      OffContent=""
+                                      VerticalAlignment="Center"
+                                      Toggled="HostOption_Changed"/>
+                    </Grid>
+
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="Sembunyikan ke tray saat dibuka"
+                                   VerticalAlignment="Center"
+                                   TextWrapping="Wrap"/>
+                        <ToggleSwitch x:Name="AutoMinimizeHostSwitch"
+                                      Grid.Column="1"
+                                      MinWidth="0"
+                                      OnContent=""
+                                      OffContent=""
+                                      VerticalAlignment="Center"
+                                      Toggled="HostOption_Changed"/>
+                    </Grid>
+
+                    <StackPanel Spacing="4" Margin="0,4,0,0">
+                        <TextBlock Text="Kualitas Stream"
+                                   Style="{StaticResource CaptionTextBlockStyle}"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                        <ComboBox x:Name="QualityComboBox"
+                                  HorizontalAlignment="Stretch"
+                                  SelectionChanged="QualityComboBox_SelectionChanged">
+                            <ComboBoxItem Content="Tajam Full HD (1080p • 30 FPS • 5.0 Mbps)" Tag="SHARP_HD"/>
+                            <ComboBoxItem Content="Seimbang HD+ (900p • 30 FPS • 3.5 Mbps)" Tag="BALANCED"/>
+                            <ComboBoxItem Content="Latensi Ultra (900p • 60 FPS)" Tag="ULTRA_LOW_LATENCY"/>
+                            <ComboBoxItem Content="Hemat Data (720p • 24 FPS)" Tag="DATA_SAVER"/>
+                        </ComboBox>
+                    </StackPanel>
+
+                    <Grid ColumnSpacing="8" Margin="0,4,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Spacing="4">
+                            <TextBlock Text="URL Signaling Server"
+                                       Style="{StaticResource CaptionTextBlockStyle}"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                            <TextBox x:Name="SignalingUrlBox"
+                                     Text="wss://remote.agoy507.my.id/ws"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Spacing="4">
+                            <TextBlock Text="Token Otorisasi Server"
+                                       Style="{StaticResource CaptionTextBlockStyle}"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                            <PasswordBox x:Name="ApiTokenBox"
+                                         PlaceholderText="Opsional"/>
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+            </Border>
 
             <!-- Daftar Perangkat Terpercaya -->
-            <StackPanel Spacing="8">
-                <TextBlock Text="Perangkat Terpercaya"
-                           Style="{StaticResource BodyStrongTextBlockStyle}"/>
-                <TextBlock x:Name="NoTrustedText"
-                           Text="Belum ada perangkat pengendali terpercaya."
-                           Style="{StaticResource CaptionTextBlockStyle}"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                <StackPanel x:Name="TrustedDevicesPanel" Spacing="6"/>
-            </StackPanel>
-
+            <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="12">
+                <StackPanel Spacing="6">
+                    <TextBlock Text="Perangkat Terpercaya"
+                               Style="{StaticResource BodyStrongTextBlockStyle}"/>
+                    <TextBlock x:Name="NoTrustedText"
+                               Text="Belum ada perangkat pengendali terpercaya."
+                               Style="{StaticResource CaptionTextBlockStyle}"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    <ScrollViewer MaxHeight="110" VerticalScrollBarVisibility="Auto">
+                        <StackPanel x:Name="TrustedDevicesPanel" Spacing="6"/>
+                    </ScrollViewer>
+                </StackPanel>
+            </Border>
         </StackPanel>
-    </ScrollViewer>
+    </Grid>
 </UserControl>

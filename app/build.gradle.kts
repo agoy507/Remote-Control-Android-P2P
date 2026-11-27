@@ -29,6 +29,20 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
+  flavorDimensions += "mode"
+  productFlavors {
+    create("full") {
+      dimension = "mode"
+      buildConfigField("boolean", "CONTROLLER_ONLY", "false")
+    }
+    create("controller") {
+      dimension = "mode"
+      applicationIdSuffix = ".controller"
+      versionNameSuffix = "-ctrl"
+      buildConfigField("boolean", "CONTROLLER_ONLY", "true")
+    }
+  }
+
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
   // and updating Android apps in AI Studio.
   signingConfigs {
@@ -67,6 +81,10 @@ android {
   compileOptions {
     sourceCompatibility = JavaVersion.VERSION_11
     targetCompatibility = JavaVersion.VERSION_11
+  }
+  lint {
+    abortOnError = false
+    checkReleaseBuilds = false
   }
   buildFeatures {
     compose = true

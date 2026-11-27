@@ -28,6 +28,8 @@ public enum RemoteSystemAction
 [JsonDerivedType(typeof(QualityChangePacket), typeDiscriminator: "quality")]
 [JsonDerivedType(typeof(HeartbeatPingPacket), typeDiscriminator: "ping")]
 [JsonDerivedType(typeof(HeartbeatPongPacket), typeDiscriminator: "pong")]
+[JsonDerivedType(typeof(CursorModePacket), typeDiscriminator: "cursor_mode")]
+[JsonDerivedType(typeof(CursorShapePacket), typeDiscriminator: "cursor_shape")]
 public abstract record RemoteControlPacket
 {
     public static RemoteControlPacket Tap(float xNorm, float yNorm, bool isLongPress = false) =>
@@ -62,6 +64,12 @@ public abstract record RemoteControlPacket
 
     public static RemoteControlPacket Pong(long sentEpochMs) =>
         new HeartbeatPongPacket(sentEpochMs);
+
+    public static RemoteControlPacket CursorMode(bool hideInVideo) =>
+        new CursorModePacket(hideInVideo);
+
+    public static RemoteControlPacket CursorShape(bool visible, int width, int height, int hotX, int hotY, string rgbaB64) =>
+        new CursorShapePacket(visible, width, height, hotX, hotY, rgbaB64);
 }
 
 public sealed record TouchTapPacket(
@@ -123,6 +131,19 @@ public sealed record HeartbeatPingPacket(
 
 public sealed record HeartbeatPongPacket(
     [property: JsonPropertyName("echoedEpochMs")] long EchoedEpochMs
+) : RemoteControlPacket;
+
+public sealed record CursorModePacket(
+    [property: JsonPropertyName("hideInVideo")] bool HideInVideo
+) : RemoteControlPacket;
+
+public sealed record CursorShapePacket(
+    [property: JsonPropertyName("visible")] bool Visible,
+    [property: JsonPropertyName("width")] int Width,
+    [property: JsonPropertyName("height")] int Height,
+    [property: JsonPropertyName("hotX")] int HotX,
+    [property: JsonPropertyName("hotY")] int HotY,
+    [property: JsonPropertyName("rgbaB64")] string RgbaB64
 ) : RemoteControlPacket;
 
 /// <summary>Codec helper untuk serialisasi / deserialisasi paket kontrol.</summary>

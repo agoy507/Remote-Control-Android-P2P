@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 using MultideviceRemote.Crypto;
+using MultideviceRemote.Diagnostics;
 using MultideviceRemote.Host;
 using MultideviceRemote.Model;
 using MultideviceRemote.Network;
@@ -40,8 +41,11 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
 
     private PendingHandshake? _pendingHandshake;
     private ActiveHostSession? _activeSession;
+    private readonly List<WebRtcIcePayload> _earlyIncomingIce = new();
+    private TaskCompletionSource<EphemeralIceConfig>? _iceRefreshTcs;
     private int _failedAuthAttempts;
     private volatile bool _stopping;
+    private volatile bool _wasReplaced;
 
     public bool IsHostRunning { get; private set; }
     public bool HasActivePeer => _activeSession != null;
@@ -77,16 +81,35 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
         public required RTCPeerConnection PeerConnection { get; init; }
         public required DesktopScreenCapturer Capturer { get; init; }
         public RTCDataChannel? DataChannel { get; set; }
+        public RTCDataChannel? RealtimeDataChannel { get; set; }
         public CancellationTokenSource? DisconnectGraceCts;
+        public volatile bool IsDisposed;
+        public long LastPliTicks;
         public long OutgoingSigSeq = 1L;
         public long ExpectedSigSeq = 1L;
         public long OutgoingDcSeq = 1L;
         public long ExpectedDcSeq = 1L;
+        public long ExpectedRtDcSeq = 1L;
+        public readonly object OutgoingDcSendLock = new();
+        public readonly SemaphoreSlim OutgoingSigSendLock = new(1, 1);
+        public readonly object OutgoingIceLock = new();
+        public bool AnswerSent;
+        public readonly List<string> PendingOutgoingIce = new();
+        public readonly object IncomingIceLock = new();
+        public bool RemoteDescriptionSet;
+        public readonly List<RTCIceCandidateInit> PendingIncomingIce = new();
     }
 
     public HostSessionCoordinator()
     {
         _logger = App.LoggerFactory.CreateLogger<HostSessionCoordinator>();
+        _injector.OnInputBlockedByPrivilege += _ =>
+        {
+            if (_activeSession != null && HostServiceControl.GetServiceState() != HostServiceState.Running)
+            {
+                OnStatusChanged?.Invoke("⚠️ Input diblokir Lock Screen / UAC / jendela Admin. Aktifkan Kontrol Lock Screen (Admin) di Mode Host.");
+            }
+        };
     }
 
     // ── Public Lifecycle ──────────────────────────────────────────────────────
@@ -261,7 +284,14 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
         sig.OnRegistered += ice =>
         {
             _iceConfig = ice;
+            TaskCompletionSource<EphemeralIceConfig>? refreshTcs;
+            lock (_sessionLock)
+            {
+                refreshTcs = _iceRefreshTcs;
+            }
+            refreshTcs?.TrySetResult(ice);
             OnSignalingStateChanged?.Invoke(true);
+            AppendSessionLog($"Signaling registered (iceServers={ice.IceServers.Count}, expiresAtMs={ice.ExpiresAtMs})");
             if (_activeSession == null)
             {
                 OnStatusChanged?.Invoke($"Standby • Siap dikendalikan (ID: {DeviceIdUtil.Format(_myDeviceId)})");
@@ -290,6 +320,12 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
         {
             _logger.LogWarning("Host signaling error: {Err}", err);
             OnError?.Invoke(err);
+        };
+
+        sig.OnReplaced += _ =>
+        {
+            _wasReplaced = true;
+            AppendSessionLog("Signaling replaced oleh koneksi lain; menunda reconnect 10 detik.");
         };
 
         sig.OnDisconnected += () =>
@@ -323,7 +359,9 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
     {
         try
         {
-            await Task.Delay(TimeSpan.FromSeconds(3), ct);
+            int delaySeconds = _wasReplaced ? 10 : 3;
+            _wasReplaced = false;
+            await Task.Delay(TimeSpan.FromSeconds(delaySeconds), ct);
             if (_stopping || !IsHostRunning || ct.IsCancellationRequested) return;
 
             if (_signaling != null)
@@ -480,14 +518,20 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
             return;
         }
 
-        // Promote pending -> active (dispose ECDH keypair, pindahkan kepemilikan keys ke ActiveHostSession)
-        _pendingHandshake = null;
-        pending.HostInit.KeyPair.Dispose();
+        // Pastikan kredensial TURN ephemeral belum kadaluwarsa sebelum membangun RTCPeerConnection
+        await EnsureFreshIceConfigAsync();
 
-        RecordTrustedController(pending.FromId, pending.FromAlias, pending.DerivedKeys.SafetyFingerprint);
+        var hostCt = _hostCts?.Token ?? CancellationToken.None;
+        var iceServers = await IceServerHelper.BuildSipSorceryIceServersAsync(_iceConfig, _logger, hostCt);
 
-        var iceServers = BuildRtcIceServers();
-        var pc = new RTCPeerConnection(new RTCConfiguration { iceServers = iceServers });
+        lock (_sessionLock)
+        {
+            if (_stopping || !IsHostRunning || _pendingHandshake != pending)
+                return;
+        }
+
+        AppendSessionLog($"[Host] ICE config prepared ({iceServers.Count} servers: {string.Join(", ", iceServers.Select(s => s.urls))})");
+        var pc = IceServerHelper.CreateSipSorceryPeerConnection(iceServers, _logger);
         var capturer = new DesktopScreenCapturer(_qualityPreset);
 
         var activeSession = new ActiveHostSession
@@ -503,10 +547,46 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
             ExpectedSigSeq = incomingSeq + 1L
         };
 
-        lock (_sessionLock)
+        bool promoted = false;
+        lock (activeSession.IncomingIceLock)
         {
-            _activeSession = activeSession;
+            List<WebRtcIcePayload> earlyIce;
+            lock (_sessionLock)
+            {
+                if (!_stopping && IsHostRunning && _pendingHandshake == pending)
+                {
+                    earlyIce = _earlyIncomingIce.Where(i => i.SessionId == pending.SessionId).ToList();
+                    _earlyIncomingIce.Clear();
+                    _pendingHandshake = null;
+                    _activeSession = activeSession;
+                    promoted = true;
+                }
+                else
+                {
+                    earlyIce = new List<WebRtcIcePayload>();
+                }
+            }
+
+            if (promoted)
+            {
+                foreach (var early in earlyIce)
+                {
+                    DecryptAndQueueOrApplyIncomingIceLocked(activeSession, early, out _);
+                }
+            }
         }
+
+        if (!promoted)
+        {
+            try { capturer.Dispose(); } catch { /* ignore */ }
+            try { pc.close(); } catch { /* ignore */ }
+            try { pc.Dispose(); } catch { /* ignore */ }
+            return;
+        }
+
+        pending.HostInit.KeyPair.Dispose();
+
+        RecordTrustedController(pending.FromId, pending.FromAlias, pending.DerivedKeys.SafetyFingerprint);
 
         // Track Video SendOnly (VP8 via VpxVideoEncoder)
         var videoTrack = new MediaStreamTrack(
@@ -514,6 +594,35 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
             MediaStreamStatusEnum.SendOnly
         );
         pc.addTrack(videoTrack);
+
+        capturer.OnCaptureDiagnostic += msg => AppendSessionLog($"[Capturer] {msg}");
+        capturer.OnCursorShapeChanged += (visible, width, height, hotX, hotY, rgbaBytes) =>
+        {
+            var dc = activeSession.DataChannel;
+            if (dc != null)
+            {
+                SendCursorShape(dc, activeSession, visible, width, height, hotX, hotY, rgbaBytes);
+            }
+        };
+
+        pc.OnReceiveReport += (_, mediaType, rtcp) =>
+        {
+            if (_activeSession != activeSession || activeSession.IsDisposed) return;
+            if (mediaType != SDPMediaTypesEnum.video || rtcp?.Feedback == null) return;
+
+            var psfbType = rtcp.Feedback.Header.PayloadFeedbackMessageType;
+            if (psfbType is PSFBFeedbackTypesEnum.PLI or PSFBFeedbackTypesEnum.FIR)
+            {
+                long nowTicks = Environment.TickCount64;
+                long prevTicks = Interlocked.Read(ref activeSession.LastPliTicks);
+                if (nowTicks - prevTicks >= 500 &&
+                    Interlocked.CompareExchange(ref activeSession.LastPliTicks, nowTicks, prevTicks) == prevTicks)
+                {
+                    _logger.LogDebug("RTCP {FeedbackType} diterima, memicu ForceKeyFrame", psfbType);
+                    activeSession.Capturer.ForceKeyFrame();
+                }
+            }
+        };
 
         capturer.OnEncodedVideoFrame += (duration, encoded) =>
         {
@@ -534,37 +643,56 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
 
         pc.onicecandidate += candidate =>
         {
-            if (candidate == null || _activeSession != activeSession || _signaling == null) return;
+            if (candidate == null || string.IsNullOrWhiteSpace(candidate.candidate)) return;
+            if (_activeSession != activeSession || _signaling == null) return;
+
+            AppendSessionLog($"[Host] Local ICE candidate: {candidate.ToShortString()}");
 
             var iceJson = JsonSerializer.Serialize(new
             {
-                sdpMid = candidate.sdpMid,
+                sdpMid = candidate.sdpMid ?? "",
                 sdpMLineIndex = candidate.sdpMLineIndex,
                 sdp = candidate.candidate
             });
 
-            try
+            bool sendNow;
+            lock (activeSession.OutgoingIceLock)
             {
-                long seq = Interlocked.Increment(ref activeSession.OutgoingSigSeq) - 1L;
-                var encrypted = _crypto.EncryptTextToBase64(
-                    aesKey: activeSession.AesKey,
-                    text: iceJson,
-                    sequenceNumber: seq,
-                    direction: E2eeCryptoEngine.DirHostToController
-                );
-                _ = _signaling.SendEncryptedIceCandidateAsync(activeSession.PeerId, encrypted, activeSession.SessionId);
+                if (activeSession.AnswerSent)
+                {
+                    sendNow = true;
+                }
+                else
+                {
+                    activeSession.PendingOutgoingIce.Add(iceJson);
+                    sendNow = false;
+                }
             }
-            catch (Exception ex)
+
+            if (sendNow)
             {
-                _logger.LogError(ex, "Gagal mengenkripsi ICE candidate Host");
+                _ = SendLocalIceCandidateSerializedAsync(activeSession, iceJson);
             }
+        };
+
+        pc.onicegatheringstatechange += gatherState =>
+        {
+            if (_activeSession != activeSession) return;
+            AppendSessionLog($"ICE gathering state={gatherState} (peer={activeSession.PeerAlias}, id={activeSession.PeerId})");
+        };
+
+        pc.oniceconnectionstatechange += iceState =>
+        {
+            if (_activeSession != activeSession) return;
+            _logger.LogInformation("Host ICE connection state: {IceState}", iceState);
+            AppendSessionLog($"ICE connection state={iceState} (peer={activeSession.PeerAlias}, id={activeSession.PeerId})");
         };
 
         pc.onconnectionstatechange += state =>
         {
+            if (_activeSession != activeSession) return;
             _logger.LogInformation("Host PeerConnection state: {State}", state);
             AppendSessionLog($"PeerConnection state={state} (peer={activeSession.PeerAlias}, id={activeSession.PeerId})");
-            if (_activeSession != activeSession) return;
 
             if (state == RTCPeerConnectionState.connected)
             {
@@ -600,6 +728,32 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
                 throw new InvalidOperationException($"setRemoteDescription gagal: {setResult}");
             }
 
+            List<RTCIceCandidateInit> bufferedRemoteIce;
+            lock (activeSession.IncomingIceLock)
+            {
+                activeSession.RemoteDescriptionSet = true;
+                bufferedRemoteIce = new List<RTCIceCandidateInit>(activeSession.PendingIncomingIce);
+                activeSession.PendingIncomingIce.Clear();
+            }
+
+            foreach (var remoteIce in bufferedRemoteIce)
+            {
+                if (_activeSession != activeSession || activeSession.IsDisposed) break;
+                if (!IceServerHelper.ShouldAcceptRemoteIceCandidate(remoteIce.candidate, out var skipReason))
+                {
+                    AppendSessionLog($"[Host] Skip remote ICE candidate ({skipReason}): {remoteIce.candidate}");
+                    continue;
+                }
+                try
+                {
+                    pc.addIceCandidate(remoteIce);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Gagal menambahkan buffered ICE candidate ke PeerConnection");
+                }
+            }
+
             var answer = pc.createAnswer();
             await pc.setLocalDescription(answer);
 
@@ -609,16 +763,44 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
                 sdp = answer.sdp
             });
 
-            long answerSeq = Interlocked.Increment(ref activeSession.OutgoingSigSeq) - 1L;
-            var encryptedAnswer = _crypto.EncryptTextToBase64(
-                aesKey: activeSession.AesKey,
-                text: answerJson,
-                sequenceNumber: answerSeq,
-                direction: E2eeCryptoEngine.DirHostToController
-            );
+            await activeSession.OutgoingSigSendLock.WaitAsync();
+            try
+            {
+                if (_activeSession != activeSession || activeSession.IsDisposed || _signaling == null)
+                    return;
 
-            await _signaling.SendEncryptedAnswerAsync(activeSession.PeerId, activeSession.SessionId, encryptedAnswer);
-            OnStatusChanged?.Invoke($"Mengirim WebRTC answer ke {activeSession.PeerAlias}…");
+                long answerSeq = Interlocked.Increment(ref activeSession.OutgoingSigSeq) - 1L;
+                var encryptedAnswer = _crypto.EncryptTextToBase64(
+                    aesKey: activeSession.AesKey,
+                    text: answerJson,
+                    sequenceNumber: answerSeq,
+                    direction: E2eeCryptoEngine.DirHostToController
+                );
+
+                await _signaling.SendEncryptedAnswerAsync(activeSession.PeerId, activeSession.SessionId, encryptedAnswer);
+            }
+            finally
+            {
+                activeSession.OutgoingSigSendLock.Release();
+            }
+
+            List<string> bufferedLocalIce;
+            lock (activeSession.OutgoingIceLock)
+            {
+                activeSession.AnswerSent = true;
+                bufferedLocalIce = new List<string>(activeSession.PendingOutgoingIce);
+                activeSession.PendingOutgoingIce.Clear();
+            }
+
+            foreach (var localIceJson in bufferedLocalIce)
+            {
+                await SendLocalIceCandidateSerializedAsync(activeSession, localIceJson);
+            }
+
+            if (_activeSession == activeSession)
+            {
+                OnStatusChanged?.Invoke($"Mengirim WebRTC answer ke {activeSession.PeerAlias}…");
+            }
         }
         catch (Exception ex)
         {
@@ -629,31 +811,87 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
 
     private void HandleIncomingIce(WebRtcIcePayload ice)
     {
-        var session = _activeSession;
-        if (session == null || session.SessionId != ice.SessionId) return;
+        ActiveHostSession? session;
+        lock (_sessionLock)
+        {
+            session = _activeSession;
+            if (session == null || session.SessionId != ice.SessionId)
+            {
+                var pending = _pendingHandshake;
+                if (pending != null && pending.SessionId == ice.SessionId)
+                {
+                    _earlyIncomingIce.Add(ice);
+                }
+                return;
+            }
+        }
+
+        if (session.IsDisposed) return;
+
+        RTCIceCandidateInit? immediateCandidate;
+        lock (session.IncomingIceLock)
+        {
+            if (session.IsDisposed || _activeSession != session) return;
+            DecryptAndQueueOrApplyIncomingIceLocked(session, ice, out immediateCandidate);
+        }
+
+        if (immediateCandidate != null && !session.IsDisposed && _activeSession == session)
+        {
+            if (!IceServerHelper.ShouldAcceptRemoteIceCandidate(immediateCandidate.candidate, out var skipReason))
+            {
+                AppendSessionLog($"[Host] Skip remote ICE candidate ({skipReason}): {immediateCandidate.candidate}");
+                return;
+            }
+            try
+            {
+                session.PeerConnection.addIceCandidate(immediateCandidate);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Gagal menambahkan ICE candidate ke PeerConnection");
+            }
+        }
+    }
+
+    private void DecryptAndQueueOrApplyIncomingIceLocked(
+        ActiveHostSession session,
+        WebRtcIcePayload ice,
+        out RTCIceCandidateInit? immediateCandidate)
+    {
+        immediateCandidate = null;
+        if (session.IsDisposed) return;
 
         try
         {
-            long expected = Interlocked.Read(ref session.ExpectedSigSeq);
+            long expected = session.ExpectedSigSeq;
             var (seq, plainJson) = _crypto.DecryptBase64ToText(
                 aesKey: session.AesKey,
                 payloadB64: ice.EncryptedCandidateB64,
                 expectedDirection: E2eeCryptoEngine.DirControllerToHost,
                 minSequenceNumber: expected
             );
-            Interlocked.Exchange(ref session.ExpectedSigSeq, seq + 1L);
+            session.ExpectedSigSeq = seq + 1L;
 
             var node = JsonNode.Parse(plainJson);
             var sdp = node?["sdp"]?.GetValue<string>() ?? "";
             var sdpMid = node?["sdpMid"]?.GetValue<string>() ?? "";
             var sdpMLineIndex = node?["sdpMLineIndex"]?.GetValue<ushort>() ?? 0;
 
-            session.PeerConnection.addIceCandidate(new RTCIceCandidateInit
+            var candidateInit = new RTCIceCandidateInit
             {
                 candidate = sdp,
                 sdpMid = sdpMid,
                 sdpMLineIndex = sdpMLineIndex
-            });
+            };
+
+            if (session.RemoteDescriptionSet)
+            {
+                immediateCandidate = candidateInit;
+            }
+            else
+            {
+                session.PendingIncomingIce.Add(candidateInit);
+            }
         }
         catch (Exception ex)
         {
@@ -661,14 +899,80 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
         }
     }
 
+    private async Task SendLocalIceCandidateSerializedAsync(ActiveHostSession session, string iceJson)
+    {
+        await session.OutgoingSigSendLock.WaitAsync();
+        try
+        {
+            if (session.IsDisposed || _activeSession != session || _signaling == null) return;
+
+            long seq = Interlocked.Increment(ref session.OutgoingSigSeq) - 1L;
+            var encrypted = _crypto.EncryptTextToBase64(
+                aesKey: session.AesKey,
+                text: iceJson,
+                sequenceNumber: seq,
+                direction: E2eeCryptoEngine.DirHostToController
+            );
+            await _signaling.SendEncryptedIceCandidateAsync(session.PeerId, encrypted, session.SessionId);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Gagal mengenkripsi/mengirim ICE candidate Host");
+        }
+        finally
+        {
+            session.OutgoingSigSendLock.Release();
+        }
+    }
+
     private void BindDataChannel(RTCDataChannel dc, ActiveHostSession session)
     {
+        bool isRealtime = dc.label?.EndsWith("-rt", StringComparison.OrdinalIgnoreCase) == true;
+        if (isRealtime)
+        {
+            session.RealtimeDataChannel = dc;
+            dc.onopen += () =>
+            {
+                _logger.LogInformation("Host Realtime DataChannel '{Label}' terbuka (unordered).", dc.label);
+                AppendSessionLog($"[Host] DataChannel realtime '{dc.label}' terbuka (ordered={dc.ordered}, maxRetransmits={dc.maxRetransmits}).");
+            };
+            dc.onmessage += (_, _, data) =>
+            {
+                if (_activeSession != session) return;
+
+                try
+                {
+                    long expected = Interlocked.Read(ref session.ExpectedRtDcSeq);
+                    var (seq, plain) = _crypto.DecryptEnvelope(
+                        aesKey: session.AesKey,
+                        envelope: data,
+                        expectedDirection: E2eeCryptoEngine.DirControllerToHost,
+                        minSequenceNumber: expected
+                    );
+                    Interlocked.Exchange(ref session.ExpectedRtDcSeq, seq + 1L);
+
+                    var packet = ControlPacketCodec.Decode(plain);
+                    if (packet != null)
+                    {
+                        HandleDecodedControlPacket(session.DataChannel ?? dc, session, packet);
+                    }
+                }
+                catch
+                {
+                    // Drop stale/out-of-order unreliable packets silently without blocking newer input.
+                }
+            };
+            return;
+        }
+
         session.DataChannel = dc;
 
         dc.onopen += () =>
         {
             _logger.LogInformation("Host DataChannel '{Label}' terbuka.", dc.label);
+            AppendSessionLog($"[Host] DataChannel kontrol '{dc.label}' terbuka (ordered={dc.ordered}).");
             session.Capturer.ForceKeyFrame();
+            session.Capturer.RequestCursorShapeResend();
         };
 
         dc.onmessage += (_, _, data) =>
@@ -687,20 +991,9 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
                 Interlocked.Exchange(ref session.ExpectedDcSeq, seq + 1L);
 
                 var packet = ControlPacketCodec.Decode(plain);
-                if (packet == null) return;
-
-                if (packet is HeartbeatPingPacket ping)
+                if (packet != null)
                 {
-                    SendPong(dc, session, ping.SentEpochMs);
-                }
-                else if (packet is QualityChangePacket quality)
-                {
-                    _qualityPreset = quality.Preset;
-                    session.Capturer.UpdateQualityPreset(quality.Preset);
-                }
-                else if (_allowInputControl)
-                {
-                    _injector.Execute(packet);
+                    HandleDecodedControlPacket(dc, session, packet);
                 }
             }
             catch (Exception ex)
@@ -710,46 +1003,127 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
         };
     }
 
-    private void SendPong(RTCDataChannel dc, ActiveHostSession session, long sentEpochMs)
+    private void HandleDecodedControlPacket(RTCDataChannel reliableChannel, ActiveHostSession session, RemoteControlPacket packet)
     {
-        if (dc.readyState != RTCDataChannelState.open) return;
+        if (packet is HeartbeatPingPacket ping)
+        {
+            SendPong(reliableChannel, session, ping.SentEpochMs);
+        }
+        else if (packet is QualityChangePacket quality)
+        {
+            _qualityPreset = quality.Preset;
+            session.Capturer.UpdateQualityPreset(quality.Preset);
+        }
+        else if (packet is CursorModePacket cursorMode)
+        {
+            session.Capturer.SetCursorHiddenInVideo(cursorMode.HideInVideo);
+            if (cursorMode.HideInVideo)
+            {
+                session.Capturer.RequestCursorShapeResend();
+            }
+        }
+        else if (_allowInputControl)
+        {
+            _injector.Execute(packet);
+        }
+    }
+
+    private void SendPong(RTCDataChannel dc, ActiveHostSession session, long sentEpochMs) =>
+        SendReliablePacket(dc, session, RemoteControlPacket.Pong(sentEpochMs));
+
+    private void SendCursorShape(
+        RTCDataChannel dc,
+        ActiveHostSession session,
+        bool visible,
+        int width,
+        int height,
+        int hotX,
+        int hotY,
+        byte[] rgbaBytes) =>
+        SendReliablePacket(
+            dc,
+            session,
+            RemoteControlPacket.CursorShape(
+                visible,
+                width,
+                height,
+                hotX,
+                hotY,
+                rgbaBytes.Length > 0 ? Convert.ToBase64String(rgbaBytes) : string.Empty));
+
+    private void SendReliablePacket(RTCDataChannel dc, ActiveHostSession session, RemoteControlPacket packet)
+    {
+        if (session.IsDisposed || dc.readyState != RTCDataChannelState.open) return;
 
         try
         {
-            byte[] plain = ControlPacketCodec.Encode(RemoteControlPacket.Pong(sentEpochMs));
-            long seq = Interlocked.Increment(ref session.OutgoingDcSeq) - 1L;
-            byte[] encrypted = _crypto.EncryptEnvelope(
-                aesKey: session.AesKey,
-                plaintext: plain,
-                sequenceNumber: seq,
-                direction: E2eeCryptoEngine.DirHostToController
-            );
-            dc.send(encrypted);
+            lock (session.OutgoingDcSendLock)
+            {
+                if (session.IsDisposed || dc.readyState != RTCDataChannelState.open) return;
+                byte[] plain = ControlPacketCodec.Encode(packet);
+                long seq = Interlocked.Increment(ref session.OutgoingDcSeq) - 1L;
+                byte[] encrypted = _crypto.EncryptEnvelope(
+                    aesKey: session.AesKey,
+                    plaintext: plain,
+                    sequenceNumber: seq,
+                    direction: E2eeCryptoEngine.DirHostToController
+                );
+                dc.send(encrypted);
+            }
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Gagal mengirim pong via DataChannel");
+            _logger.LogDebug(ex, "Gagal mengirim paket {Type} via DataChannel", packet.GetType().Name);
         }
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
-    private List<RTCIceServer> BuildRtcIceServers()
+    private async Task EnsureFreshIceConfigAsync()
     {
-        if (_iceConfig != null && _iceConfig.IceServers.Count > 0)
+        var sig = _signaling;
+        if (sig == null) return;
+
+        var currentIce = _iceConfig;
+        if (currentIce != null && !currentIce.IsExpired()) return;
+
+        var tcs = new TaskCompletionSource<EphemeralIceConfig>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_sessionLock)
         {
-            return _iceConfig.IceServers.Select(s => new RTCIceServer
-            {
-                urls = string.Join(",", s.Urls),
-                username = s.Username,
-                credential = s.Credential
-            }).ToList();
+            _iceRefreshTcs = tcs;
         }
 
-        return new List<RTCIceServer>
+        try
         {
-            new RTCIceServer { urls = "stun:stun.l.google.com:19302" }
-        };
+            AppendSessionLog("Kredensial TURN/ICE mendekati atau melewati masa berlaku; mengirim ulang register ke signaling…");
+            bool sent = await sig.RefreshRegistrationAsync();
+            if (!sent) return;
+
+            var completed = await Task.WhenAny(tcs.Task, Task.Delay(TimeSpan.FromMilliseconds(2500)));
+            if (completed == tcs.Task)
+            {
+                _iceConfig = await tcs.Task;
+            }
+            else
+            {
+                _logger.LogWarning("Timeout 2500ms menunggu refresh kredensial ICE dari signaling server.");
+                AppendSessionLog("Timeout 2500ms menunggu refresh kredensial ICE dari signaling.");
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Gagal menyegarkan kredensial ICE dari signaling");
+        }
+        finally
+        {
+            lock (_sessionLock)
+            {
+                if (ReferenceEquals(_iceRefreshTcs, tcs))
+                {
+                    _iceRefreshTcs = null;
+                }
+            }
+        }
     }
 
     private void RecordTrustedController(string deviceId, string alias, string fingerprint)
@@ -804,24 +1178,7 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
         }
     }
 
-    private static void AppendSessionLog(string message)
-    {
-        try
-        {
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "MultideviceRemote");
-            Directory.CreateDirectory(dir);
-            var logPath = Path.Combine(dir, "session.log");
-            if (File.Exists(logPath) && new FileInfo(logPath).Length > 512 * 1024)
-            {
-                var lines = File.ReadAllLines(logPath);
-                File.WriteAllLines(logPath, lines.Skip(Math.Max(0, lines.Length - 200)));
-            }
-            File.AppendAllText(logPath, $"[{DateTimeOffset.Now:O}] {message}{Environment.NewLine}");
-        }
-        catch { /* ignore logging failure */ }
-    }
+    private static void AppendSessionLog(string message) => SessionLogWriter.Append(message);
 
     private void CleanupActivePeerFromEvent(string reason)
     {
@@ -846,6 +1203,7 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
 
     private static void DisposeActiveSessionResources(ActiveHostSession session)
     {
+        session.IsDisposed = true;
         CancelDisconnectGrace(session);
         try { session.Capturer.Dispose(); } catch { /* ignore */ }
         try { session.PeerConnection.close(); } catch { /* ignore */ }
@@ -856,8 +1214,17 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
 
     private void ClearPendingHandshake(bool disposeAll)
     {
-        var pending = _pendingHandshake;
-        _pendingHandshake = null;
+        PendingHandshake? pending;
+        TaskCompletionSource<EphemeralIceConfig>? refreshTcs;
+        lock (_sessionLock)
+        {
+            pending = _pendingHandshake;
+            _pendingHandshake = null;
+            _earlyIncomingIce.Clear();
+            refreshTcs = _iceRefreshTcs;
+            _iceRefreshTcs = null;
+        }
+        refreshTcs?.TrySetCanceled();
         if (pending == null || !disposeAll) return;
 
         try { pending.HostInit.KeyPair.Dispose(); } catch { /* ignore */ }
@@ -868,5 +1235,6 @@ public sealed class HostSessionCoordinator : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await StopHostAsync();
+        _injector.Dispose();
     }
 }

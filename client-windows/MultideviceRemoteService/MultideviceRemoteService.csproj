@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0-windows10.0.19041.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <RootNamespace>MultideviceRemoteService</RootNamespace>
+    <ApplicationIcon>..\MultideviceRemote\Assets\AppIcon.ico</ApplicationIcon>
+    <Platforms>x64</Platforms>
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+    <SelfContained Condition="'$(RuntimeIdentifier)' != ''">true</SelfContained>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>13</LangVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\MultideviceRemote\Model\RemoteControlPacket.cs" Link="Shared\RemoteControlPacket.cs" />
+    <Compile Include="..\MultideviceRemote\Host\NativeDesktopMethods.cs" Link="Shared\NativeDesktopMethods.cs" />
+    <Compile Include="..\MultideviceRemote\Host\Win32DesktopCapture.cs" Link="Shared\Win32DesktopCapture.cs" />
+    <Compile Include="..\MultideviceRemote\Host\Win32DesktopInput.cs" Link="Shared\Win32DesktopInput.cs" />
+    <Compile Include="..\MultideviceRemote\Host\DesktopAgentProtocol.cs" Link="Shared\DesktopAgentProtocol.cs" />
+  </ItemGroup>
+
+</Project>

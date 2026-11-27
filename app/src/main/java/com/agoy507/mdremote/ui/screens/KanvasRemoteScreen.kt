@@ -1,5 +1,6 @@
 package com.agoy507.mdremote.ui.screens
 
+import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
@@ -79,8 +80,10 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -92,12 +95,14 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.agoy507.mdremote.R
 import com.agoy507.mdremote.model.ConnectionTelemetry
+import com.agoy507.mdremote.model.RemoteCursorSprite
 import com.agoy507.mdremote.model.RemoteMouseAction
 import com.agoy507.mdremote.model.RemoteMouseButton
 import com.agoy507.mdremote.model.RemoteSystemAction
@@ -138,10 +143,12 @@ fun KanvasRemoteScreen(
     targetAlias: String,
     telemetry: ConnectionTelemetry,
     currentQuality: StreamQualityPreset,
+    cursorSprite: RemoteCursorSprite? = null,
     webRtcManager: WebRtcRemoteManager,
     onSendTap: (xNorm: Float, yNorm: Float, isLongPress: Boolean) -> Unit,
     onSendSwipe: (startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Long) -> Unit,
     onSendMouseMove: (xNorm: Float, yNorm: Float) -> Unit,
+    onSetCursorMode: (hideInVideo: Boolean) -> Unit = {},
     onSendMouseButton: (xNorm: Float, yNorm: Float, button: RemoteMouseButton, action: RemoteMouseAction) -> Unit,
     onSendMouseScroll: (xNorm: Float, yNorm: Float, deltaX: Float, deltaY: Float) -> Unit,
     onSendKeyEvent: (key: String, ctrl: Boolean, alt: Boolean, shift: Boolean, meta: Boolean) -> Unit,
@@ -232,6 +239,20 @@ fun KanvasRemoteScreen(
                 inputMode = autoMode
             }
         }
+    }
+
+    LaunchedEffect(targetId, inputMode) {
+        onSetCursorMode(inputMode == RemoteInputMode.TOUCHPAD)
+    }
+
+    DisposableEffect(targetId) {
+        onDispose {
+            onSetCursorMode(false)
+        }
+    }
+
+    val cursorBitmap = remember(cursorSprite) {
+        decodeCursorSpriteBitmap(cursorSprite)
     }
 
     val renderer = remember { TextureVideoRenderer(context) }
@@ -834,7 +855,7 @@ fun KanvasRemoteScreen(
                                                 latestVideoTopAnchor,
                                             )
                                             val now = System.currentTimeMillis()
-                                            if (now - lastMoveSentTimeMs >= 18L) {
+                                            if (now - lastMoveSentTimeMs >= 14L) {
                                                 lastMoveSentTimeMs = now
                                                 latestOnMouseMove(nextCursor.x, nextCursor.y)
                                             }
@@ -893,25 +914,41 @@ fun KanvasRemoteScreen(
                             style = Stroke(width = 2.dp.toPx()),
                         )
                     }
-                    val arrowPath = Path().apply {
-                        moveTo(pt.x, pt.y)
-                        lineTo(pt.x, pt.y + 20.dp.toPx())
-                        lineTo(pt.x + 5.dp.toPx(), pt.y + 15.5.dp.toPx())
-                        lineTo(pt.x + 9.5.dp.toPx(), pt.y + 23.dp.toPx())
-                        lineTo(pt.x + 12.5.dp.toPx(), pt.y + 21.5.dp.toPx())
-                        lineTo(pt.x + 8.dp.toPx(), pt.y + 14.dp.toPx())
-                        lineTo(pt.x + 14.dp.toPx(), pt.y + 14.dp.toPx())
-                        close()
+                    val sprite = cursorSprite
+                    val bmp = cursorBitmap
+                    if (sprite != null && bmp != null && sprite.visible) {
+                        val drawSizePx = with(density) { 26.dp.toPx() }.coerceAtLeast(18f)
+                        val scale = drawSizePx / sprite.width.coerceAtLeast(1).toFloat()
+                        val dstW = (sprite.width * scale).toInt().coerceAtLeast(1)
+                        val dstH = (sprite.height * scale).toInt().coerceAtLeast(1)
+                        val dstX = (pt.x - sprite.hotX * scale).toInt()
+                        val dstY = (pt.y - sprite.hotY * scale).toInt()
+                        drawImage(
+                            image = bmp,
+                            dstOffset = IntOffset(dstX, dstY),
+                            dstSize = IntSize(dstW, dstH),
+                        )
+                    } else if (sprite == null || sprite.visible) {
+                        val arrowPath = Path().apply {
+                            moveTo(pt.x, pt.y)
+                            lineTo(pt.x, pt.y + 20.dp.toPx())
+                            lineTo(pt.x + 5.dp.toPx(), pt.y + 15.5.dp.toPx())
+                            lineTo(pt.x + 9.5.dp.toPx(), pt.y + 23.dp.toPx())
+                            lineTo(pt.x + 12.5.dp.toPx(), pt.y + 21.5.dp.toPx())
+                            lineTo(pt.x + 8.dp.toPx(), pt.y + 14.dp.toPx())
+                            lineTo(pt.x + 14.dp.toPx(), pt.y + 14.dp.toPx())
+                            close()
+                        }
+                        drawPath(
+                            path = arrowPath,
+                            color = Color.Black,
+                            style = Stroke(width = 2.8.dp.toPx(), join = StrokeJoin.Round),
+                        )
+                        drawPath(
+                            path = arrowPath,
+                            color = if (isDragLocked) ElectricCyan else Color.White,
+                        )
                     }
-                    drawPath(
-                        path = arrowPath,
-                        color = Color.Black,
-                        style = Stroke(width = 2.8.dp.toPx(), join = StrokeJoin.Round),
-                    )
-                    drawPath(
-                        path = arrowPath,
-                        color = if (isDragLocked) ElectricCyan else Color.White,
-                    )
                 } else {
                     drawRect(
                         color = Color.White.copy(alpha = 0.22f),
@@ -1716,4 +1753,23 @@ private fun computeSpan(points: List<Offset>, centroid: Offset): Float {
         sumDist += (p - centroid).getDistance()
     }
     return (sumDist / points.size) * 2f
+}
+
+private fun decodeCursorSpriteBitmap(sprite: RemoteCursorSprite?): ImageBitmap? {
+    if (sprite == null || !sprite.visible || sprite.width <= 0 || sprite.height <= 0) {
+        return null
+    }
+    val pixelCount = sprite.width * sprite.height
+    if (sprite.rgbaBytes.size < pixelCount * 4) return null
+    val argb = IntArray(pixelCount)
+    var srcIdx = 0
+    for (i in 0 until pixelCount) {
+        val r = sprite.rgbaBytes[srcIdx].toInt() and 0xFF
+        val g = sprite.rgbaBytes[srcIdx + 1].toInt() and 0xFF
+        val b = sprite.rgbaBytes[srcIdx + 2].toInt() and 0xFF
+        val a = sprite.rgbaBytes[srcIdx + 3].toInt() and 0xFF
+        argb[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+        srcIdx += 4
+    }
+    return Bitmap.createBitmap(argb, sprite.width, sprite.height, Bitmap.Config.ARGB_8888).asImageBitmap()
 }

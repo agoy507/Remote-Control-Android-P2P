@@ -114,6 +114,36 @@ data class ConnectionTelemetry(
     val safetyFingerprint: String = "",
 )
 
+data class RemoteCursorSprite(
+    val visible: Boolean,
+    val width: Int,
+    val height: Int,
+    val hotX: Int,
+    val hotY: Int,
+    val rgbaBytes: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is RemoteCursorSprite) return false
+        return visible == other.visible &&
+            width == other.width &&
+            height == other.height &&
+            hotX == other.hotX &&
+            hotY == other.hotY &&
+            rgbaBytes.contentEquals(other.rgbaBytes)
+    }
+
+    override fun hashCode(): Int {
+        var result = visible.hashCode()
+        result = 31 * result + width
+        result = 31 * result + height
+        result = 31 * result + hotX
+        result = 31 * result + hotY
+        result = 31 * result + rgbaBytes.contentHashCode()
+        return result
+    }
+}
+
 sealed interface SignalingStatus {
     data object Disconnected : SignalingStatus
     data object Connecting : SignalingStatus

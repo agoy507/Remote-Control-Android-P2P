@@ -38,14 +38,17 @@ public sealed class SignalingClient : IAsyncDisposable
     public event Action<string, string>? OnOffer;        // (fromId, sdpEncryptedB64)
     public event Action<WebRtcOfferPayload>? OnWebRtcOffer;
     public event Action<string, string>? OnAnswer;       // (fromId, sdpEncryptedB64)
+    public event Action<WebRtcAnswerPayload>? OnWebRtcAnswer;
     public event Action<string, string>? OnIceCandidate; // (fromId, candidateEncryptedB64)
     public event Action<WebRtcIcePayload>? OnWebRtcIce;
     public event Action<string>? OnSessionEnded;         // reason
     public event Action<string, string>? OnSessionEndedWithId; // (sessionId, reason)
+    public event Action<string>? OnReplaced;
     public event Action<string>? OnError;
     public event Action? OnDisconnected;
 
     private string? _myDeviceId;
+    private string? _myAlias;
 
     public SignalingClient(string signalingUrl, string apiToken = "")
     {
@@ -59,6 +62,7 @@ public sealed class SignalingClient : IAsyncDisposable
     public async Task ConnectAsync(string deviceId, string alias, CancellationToken ct = default)
     {
         _myDeviceId = deviceId;
+        _myAlias = alias;
 
         if (_cts is not null)
         {
@@ -118,6 +122,23 @@ public sealed class SignalingClient : IAsyncDisposable
     public async Task SendPingAsync() =>
         await SendRawAsync(new { type = "ping", ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
 
+    /// <summary>
+    /// Mengirim ulang pesan register pada WebSocket aktif untuk memperbarui kredensial TURN ephemeral.
+    /// </summary>
+    public async Task<bool> RefreshRegistrationAsync()
+    {
+        if (_ws?.State != WebSocketState.Open || string.IsNullOrWhiteSpace(_myDeviceId))
+            return false;
+
+        await SendRawAsync(new
+        {
+            type = "register",
+            deviceId = _myDeviceId,
+            alias = _myAlias ?? "Windows PC"
+        });
+        return true;
+    }
+
     public async Task DisconnectAsync()
     {
         await (_cts?.CancelAsync() ?? Task.CompletedTask);
@@ -165,13 +186,23 @@ public sealed class SignalingClient : IAsyncDisposable
 
     private async Task PingLoopAsync(CancellationToken ct)
     {
+        int pingCount = 0;
         try
         {
             while (!ct.IsCancellationRequested)
             {
                 await Task.Delay(TimeSpan.FromSeconds(20), ct);
                 if (_ws?.State == WebSocketState.Open)
+                {
                     await SendPingAsync();
+                    pingCount++;
+                    // Refresh kredensial TURN ephemeral setiap ~40 menit (TTL server 60 menit)
+                    if (pingCount >= 120)
+                    {
+                        pingCount = 0;
+                        await RefreshRegistrationAsync();
+                    }
+                }
             }
         }
         catch (OperationCanceledException) { /* normal */ }
@@ -241,10 +272,11 @@ public sealed class SignalingClient : IAsyncDisposable
                     break;
 
                 case "webrtc_answer":
-                    OnAnswer?.Invoke(
-                        node!["fromId"]?.GetValue<string>() ?? "",
-                        node["payload"]?.GetValue<string>() ?? ""
-                    );
+                    var answerSessionId = node!["sessionId"]?.GetValue<string>() ?? "";
+                    var answerFromId = node["fromId"]?.GetValue<string>() ?? "";
+                    var answerSdpPayload = node["payload"]?.GetValue<string>() ?? "";
+                    OnAnswer?.Invoke(answerFromId, answerSdpPayload);
+                    OnWebRtcAnswer?.Invoke(new WebRtcAnswerPayload(answerSessionId, answerFromId, answerSdpPayload));
                     break;
 
                 case "webrtc_ice":
@@ -264,11 +296,16 @@ public sealed class SignalingClient : IAsyncDisposable
                     break;
 
                 case "peer_offline":
-                    OnSessionEnded?.Invoke(node?["message"]?.GetValue<string>() ?? "Perangkat target sedang offline");
+                    var offlineSessionId = node?["sessionId"]?.GetValue<string>() ?? "";
+                    var offlineMsg = node?["message"]?.GetValue<string>() ?? "Perangkat target sedang offline";
+                    OnSessionEnded?.Invoke(offlineMsg);
+                    OnSessionEndedWithId?.Invoke(offlineSessionId, offlineMsg);
                     break;
 
                 case "replaced":
-                    OnSessionEnded?.Invoke("Sesi digantikan oleh koneksi baru.");
+                    const string replacedMsg = "Sesi digantikan oleh koneksi baru.";
+                    OnReplaced?.Invoke(replacedMsg);
+                    OnSessionEnded?.Invoke(replacedMsg);
                     break;
 
                 case "error":
@@ -383,6 +420,13 @@ public sealed record WebRtcOfferPayload(
     string FromId,
     string EncryptedSdpB64,
     string ClientProofB64
+);
+
+/// <summary>Payload dari webrtc_answer terenkripsi.</summary>
+public sealed record WebRtcAnswerPayload(
+    string SessionId,
+    string FromId,
+    string EncryptedSdpB64
 );
 
 /// <summary>Payload dari webrtc_ice terenkripsi.</summary>

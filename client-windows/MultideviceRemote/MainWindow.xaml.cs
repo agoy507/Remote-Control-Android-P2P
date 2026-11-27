@@ -22,7 +22,7 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
         ExtendsContentIntoTitleBar = true;
-        AppWindow.Resize(new Windows.Graphics.SizeInt32(920, 720));
+        AppWindow.Resize(new Windows.Graphics.SizeInt32(960, 680));
         var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
         if (File.Exists(iconPath))
         {
@@ -225,7 +225,8 @@ public sealed partial class MainWindow : Window
             myAlias: settings.MyAlias.Length > 0 ? settings.MyAlias : Environment.MachineName,
             targetDeviceId: e.TargetDeviceId,
             targetPassword: e.TargetPassword,
-            swapChainPanel: RemoteView.SwapChainPanel
+            swapChainPanel: RemoteView.SwapChainPanel,
+            apiToken: settings.ServerApiToken ?? ""
         );
 
         _session.OnConnected += () => DispatcherQueue.TryEnqueue(() =>

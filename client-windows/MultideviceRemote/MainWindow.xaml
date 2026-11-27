@@ -19,7 +19,7 @@
                         Orientation="Horizontal"
                         HorizontalAlignment="Center"
                         Spacing="8"
-                        Padding="16,36,16,8">
+                        Padding="16,30,16,4">
                 <Button x:Name="ControllerTabButton"
                         Content="🎮 Kendalikan"
                         Click="ControllerTabButton_Click"/>

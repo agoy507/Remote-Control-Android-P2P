@@ -2,6 +2,7 @@ using System.Net.Sockets;
 using Microsoft.UI.Xaml;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using MultideviceRemote.Diagnostics;
 
 namespace MultideviceRemote;
 
@@ -27,8 +28,10 @@ public partial class App : Application
         LoggerFactory = Microsoft.Extensions.Logging.LoggerFactory.Create(builder =>
         {
             builder.AddConsole();
+            builder.AddProvider(new SessionFileLoggerProvider());
             builder.SetMinimumLevel(LogLevel.Debug);
         });
+        SIPSorcery.LogFactory.Set(LoggerFactory);
 
         InitializeComponent();
     }
