@@ -432,4 +432,110 @@ describe('Unified MDremote Signaling + Antigravity Relay', () => {
       await keyed.srv.close();
     }
   });
+
+  test('Pair follows the PIN across bridges and the token sticks to its bridge', async () => {
+    // Fake bridge: answers pair only for its own PIN, echoes its id on
+    // /api/v1/status, and answers ws_open frames on its tunnel.
+    function fakeBridge(ws, bridgeId, pin) {
+      ws.on('message', (raw) => {
+        const frame = JSON.parse(raw.toString('utf8'));
+        if (frame.type === 'ws_open') {
+          ws.send(
+            JSON.stringify({
+              type: 'ws_message',
+              session_id: frame.session_id,
+              data: JSON.stringify({ bridge: bridgeId, event: 'CONNECTED' }),
+            }),
+          );
+          return;
+        }
+        if (frame.type !== 'http_request') return;
+        const body = frame.body_b64
+          ? JSON.parse(Buffer.from(frame.body_b64, 'base64').toString('utf8'))
+          : {};
+        let statusCode = 200;
+        let payload;
+        if (frame.path === '/api/v1/auth/pair') {
+          if (body.pin === pin) {
+            payload = {
+              success: true,
+              data: { token: `tok-${bridgeId}`, token_type: 'Bearer', expires_in: 3600 },
+            };
+          } else {
+            statusCode = 401;
+            payload = { success: false, detail: 'Invalid or expired pairing PIN' };
+          }
+        } else {
+          payload = { bridge: bridgeId, path: frame.path };
+        }
+        ws.send(
+          JSON.stringify({
+            type: 'http_response',
+            request_id: frame.request_id,
+            status_code: statusCode,
+            headers: { 'Content-Type': 'application/json' },
+            body_b64: Buffer.from(JSON.stringify(payload)).toString('base64'),
+          }),
+        );
+      });
+    }
+
+    const bridgeDefault = await wsOpen(`${ctx.wsBaseUrl}/ag/tunnel?bridge_id=default`, {
+      'X-Ag-Bridge-Secret': 'super-bridge-secret-32chars-min!!',
+    });
+    fakeBridge(bridgeDefault, 'default', '111111');
+    const bridgePc2 = await wsOpen(`${ctx.wsBaseUrl}/ag/tunnel?bridge_id=pc2`, {
+      'X-Ag-Bridge-Secret': 'super-bridge-secret-32chars-min!!',
+    });
+    fakeBridge(bridgePc2, 'pc2', '222222');
+
+    try {
+      // pc2's PIN pairs through the default route: fan-out must find pc2.
+      const pairPc2 = await fetch(`${ctx.baseUrl}/ag/api/v1/auth/pair`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: '222222', device_id: 'hp', device_name: 'HP' }),
+      });
+      assert.equal(pairPc2.status, 200);
+      assert.equal((await pairPc2.json()).data.token, 'tok-pc2');
+
+      // Later calls with pc2's token must keep reaching pc2, not default.
+      const statusPc2 = await fetch(`${ctx.baseUrl}/ag/api/v1/status`, {
+        headers: { Authorization: 'Bearer tok-pc2' },
+      });
+      assert.equal(statusPc2.status, 200);
+      assert.equal((await statusPc2.json()).bridge, 'pc2');
+
+      // Default bridge's own PIN still pairs to default, and its token sticks.
+      const pairDefault = await fetch(`${ctx.baseUrl}/ag/api/v1/auth/pair`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: '111111', device_id: 'hp', device_name: 'HP' }),
+      });
+      assert.equal(pairDefault.status, 200);
+      assert.equal((await pairDefault.json()).data.token, 'tok-default');
+      const statusDefault = await fetch(`${ctx.baseUrl}/ag/api/v1/status`, {
+        headers: { Authorization: 'Bearer tok-default' },
+      });
+      assert.equal((await statusDefault.json()).bridge, 'default');
+
+      // Unknown PIN is rejected by every bridge.
+      const pairBad = await fetch(`${ctx.baseUrl}/ag/api/v1/auth/pair`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: '999999', device_id: 'hp', device_name: 'HP' }),
+      });
+      assert.equal(pairBad.status, 401);
+
+      // Mobile WS with pc2's token must open on pc2.
+      const mobileWs = await wsOpen(`${ctx.wsBaseUrl}/ag/ws/events?token=tok-pc2`);
+      const welcome = JSON.parse(await nextWsMessage(mobileWs));
+      assert.equal(welcome.bridge, 'pc2');
+      assert.equal(welcome.event, 'CONNECTED');
+      mobileWs.close();
+    } finally {
+      bridgeDefault.close();
+      bridgePc2.close();
+    }
+  });
 });

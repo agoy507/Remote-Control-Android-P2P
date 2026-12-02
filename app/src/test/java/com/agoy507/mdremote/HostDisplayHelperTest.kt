@@ -10,7 +10,7 @@ class HostDisplayHelperTest {
     @Test
     fun `computeCaptureDimensionsForPreset caps long edge and keeps even aspect-matched sizes`() {
         assertEquals(
-            864 to 1920,
+            1080 to 2400,
             HostDisplayHelper.computeCaptureDimensionsForPreset(1080, 2400, StreamQualityPreset.SHARP_HD),
         )
         assertEquals(
@@ -22,12 +22,16 @@ class HostDisplayHelperTest {
             HostDisplayHelper.computeCaptureDimensionsForPreset(1080, 2400, StreamQualityPreset.DATA_SAVER),
         )
         assertEquals(
-            886 to 1920,
+            1080 to 2340,
             HostDisplayHelper.computeCaptureDimensionsForPreset(1080, 2340, StreamQualityPreset.SHARP_HD),
         )
         assertEquals(
-            1920 to 864,
+            2400 to 1080,
             HostDisplayHelper.computeCaptureDimensionsForPreset(2400, 1080, StreamQualityPreset.SHARP_HD),
+        )
+        assertEquals(
+            1080 to 2400,
+            HostDisplayHelper.computeCaptureDimensionsForPreset(1440, 3200, StreamQualityPreset.SHARP_HD),
         )
     }
 

@@ -47,6 +47,7 @@ class WebRtcRemoteManager(
         fun onLocalSdpCreated(sdp: SessionDescription)
         fun onLocalIceCandidate(candidate: IceCandidate)
         fun onPeerConnectionStateChanged(state: PeerConnection.PeerConnectionState)
+        fun onControlChannelOpen() = Unit
         fun onControlPacketReceived(packet: RemoteControlPacket)
         fun onScreenCaptureStopped()
         fun onError(message: String)
@@ -63,6 +64,7 @@ class WebRtcRemoteManager(
 
     private var aesKey: SecretKey? = null
     private var isControllerRole: Boolean = false
+    private var controllerPreset: StreamQualityPreset = StreamQualityPreset.SHARP_HD
     private var callbacks: Callbacks? = null
     private var statsJob: Job? = null
     private var lastBytesCount: Long = 0L
@@ -113,6 +115,7 @@ class WebRtcRemoteManager(
         this.callbacks = sessionCallbacks
         this.aesKey = aesSessionKey
         this.isControllerRole = isController
+        this.controllerPreset = qualityPreset
         outgoingSeq.set(1L)
         expectedIncomingSeq.set(1L)
         outgoingRtSeq.set(1L)
@@ -182,6 +185,9 @@ class WebRtcRemoteManager(
                 }
 
                 override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
+                    if (newState == PeerConnection.PeerConnectionState.CONNECTED && !isControllerRole) {
+                        hostCaptureHandle?.reapplyBitrateLimit()
+                    }
                     callbacks?.onPeerConnectionStateChanged(newState)
                 }
             },
@@ -234,6 +240,7 @@ class WebRtcRemoteManager(
         if (!isControllerRole) {
             hostCaptureHandle?.updateQualityPreset(preset)
         } else {
+            controllerPreset = preset
             sendControlPacket(RemoteControlPacket.QualityChange(preset))
         }
     }
@@ -247,8 +254,20 @@ class WebRtcRemoteManager(
         pc.createOffer(
             object : SimpleSdpObserver("createOffer") {
                 override fun onCreateSuccess(sdp: SessionDescription) {
-                    pc.setLocalDescription(SimpleSdpObserver("setLocalOffer"), sdp)
-                    dispatchLocalSdpAndFlushIce(sdp)
+                    val tunedOffer = if (isControllerRole) {
+                        val preset = controllerPreset
+                        val tunedDesc = SdpBitrateTuner.injectVideoBitrateHints(
+                            sdp = sdp.description,
+                            startKbps = SdpBitrateTuner.startBitrateKbpsFor(preset),
+                            minKbps = SdpBitrateTuner.minBitrateKbpsFor(preset),
+                            maxKbps = preset.maxBitrateKbps,
+                        )
+                        SessionDescription(sdp.type, tunedDesc)
+                    } else {
+                        sdp
+                    }
+                    pc.setLocalDescription(SimpleSdpObserver("setLocalOffer"), tunedOffer)
+                    dispatchLocalSdpAndFlushIce(tunedOffer)
                 }
             },
             constraints,
@@ -275,9 +294,31 @@ class WebRtcRemoteManager(
                         }
                         pc.createAnswer(
                             object : SimpleSdpObserver("createAnswer") {
-                                override fun onCreateSuccess(answer: SessionDescription) {
-                                    pc.setLocalDescription(SimpleSdpObserver("setLocalAnswer"), answer)
-                                    dispatchLocalSdpAndFlushIce(answer)
+                                override fun onCreateSuccess(sdp: SessionDescription) {
+                                    val tunedAnswer = if (!isControllerRole) {
+                                        val preset = hostCaptureHandle?.currentPreset()
+                                            ?: StreamQualityPreset.SHARP_HD
+                                        val tunedDesc = SdpBitrateTuner.injectVideoBitrateHints(
+                                            sdp = sdp.description,
+                                            startKbps = SdpBitrateTuner.startBitrateKbpsFor(preset),
+                                            minKbps = SdpBitrateTuner.minBitrateKbpsFor(preset),
+                                            maxKbps = preset.maxBitrateKbps,
+                                        )
+                                        SessionDescription(sdp.type, tunedDesc)
+                                    } else {
+                                        sdp
+                                    }
+                                    pc.setLocalDescription(
+                                        object : SimpleSdpObserver("setLocalAnswer") {
+                                            override fun onSetSuccess() {
+                                                if (!isControllerRole) {
+                                                    hostCaptureHandle?.reapplyBitrateLimit()
+                                                }
+                                            }
+                                        },
+                                        tunedAnswer,
+                                    )
+                                    dispatchLocalSdpAndFlushIce(tunedAnswer)
                                 }
                             },
                             constraints,
@@ -379,7 +420,11 @@ class WebRtcRemoteManager(
         channel.registerObserver(
             object : DataChannel.Observer {
                 override fun onBufferedAmountChange(previousAmount: Long) = Unit
-                override fun onStateChange() = Unit
+                override fun onStateChange() {
+                    if (!isRealtime && channel.state() == DataChannel.State.OPEN) {
+                        callbacks?.onControlChannelOpen()
+                    }
+                }
 
                 override fun onMessage(buffer: DataChannel.Buffer) {
                     val key = aesKey ?: return

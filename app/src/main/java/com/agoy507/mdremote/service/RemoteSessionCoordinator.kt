@@ -715,6 +715,14 @@ class RemoteSessionCoordinator private constructor(private val appContext: Conte
                     }
                 }
 
+                override fun onControlChannelOpen() {
+                    scope.launch {
+                        if (activeControllerSession?.sessionId != ctrl.sessionId) return@launch
+                        val desiredPreset = preferences.qualityPresetFlow.first()
+                        webRtc.sendControlPacket(RemoteControlPacket.QualityChange(desiredPreset))
+                    }
+                }
+
                 override fun onControlPacketReceived(packet: RemoteControlPacket) {
                     when (packet) {
                         is RemoteControlPacket.HeartbeatPong -> {

@@ -22,6 +22,7 @@ import com.agoy507.mdremote.service.RemoteHostService
 import com.agoy507.mdremote.service.RemoteStandbyService
 import com.agoy507.mdremote.ui.components.IncomingApprovalDialog
 import com.agoy507.mdremote.ui.screens.BerandaScreen
+import com.agoy507.mdremote.webrtc.SdpBitrateTuner
 import kotlinx.coroutines.flow.StateFlow
 import org.webrtc.EglBase
 import org.webrtc.PeerConnection
@@ -206,6 +207,8 @@ object HostPlatformBridge {
             return true
         }
 
+        override fun currentPreset(): StreamQualityPreset = currentHostPreset
+
         override fun updateQualityPreset(preset: StreamQualityPreset) {
             currentHostPreset = preset
             val (capW, capH) = calculateCaptureDimensions(preset)
@@ -216,6 +219,10 @@ object HostPlatformBridge {
                 videoCapturer?.changeCaptureFormat(capW, capH, preset.fps)
             }
             applyBitrateLimit(preset)
+        }
+
+        override fun reapplyBitrateLimit() {
+            applyBitrateLimit(currentHostPreset)
         }
 
         override fun stopAndDispose() {
@@ -287,9 +294,11 @@ object HostPlatformBridge {
                 StreamQualityPreset.ULTRA_LOW_LATENCY -> RtpParameters.DegradationPreference.BALANCED
                 else -> RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
             }
+            val maxBps = preset.maxBitrateKbps * 1000
+            val minBps = SdpBitrateTuner.minBitrateKbpsFor(preset) * 1000
             for (encoding in params.encodings) {
-                encoding.maxBitrateBps = preset.maxBitrateKbps * 1000
-                encoding.minBitrateBps = (preset.maxBitrateKbps * 350).coerceAtLeast(600_000)
+                encoding.maxBitrateBps = maxBps
+                encoding.minBitrateBps = minBps.coerceAtMost(maxBps)
                 encoding.maxFramerate = preset.fps
                 encoding.scaleResolutionDownBy = 1.0
             }

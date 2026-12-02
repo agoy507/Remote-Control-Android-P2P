@@ -2,6 +2,7 @@ package com.agoy507.mdremote.webrtc
 
 import android.content.Context
 import android.graphics.SurfaceTexture
+import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.Matrix
 import android.view.TextureView
@@ -50,6 +51,14 @@ internal class ZoomableGlDrawer(
     private var zoomLocation: Int = -1
     private var customShaderFailed: Boolean = false
 
+    private var oesProgram: Int = 0
+    private var oesInPosLocation: Int = -1
+    private var oesInTcLocation: Int = -1
+    private var oesTexMatrixLocation: Int = -1
+    private var oesTexelSizeLocation: Int = -1
+    private var oesZoomLocation: Int = -1
+    private var customOesShaderFailed: Boolean = false
+
     override fun drawOes(
         oesTextureId: Int,
         texMatrix: FloatArray,
@@ -61,6 +70,32 @@ internal class ZoomableGlDrawer(
         viewportHeight: Int,
     ) {
         val crop = prepareDraw(texMatrix, frameWidth, frameHeight, viewportWidth, viewportHeight) ?: return
+        val effectiveW = (if (rotatedFrameWidth > 0) rotatedFrameWidth else frameWidth).coerceAtLeast(1)
+        val effectiveH = (if (rotatedFrameHeight > 0) rotatedFrameHeight else frameHeight).coerceAtLeast(1)
+
+        if (!customOesShaderFailed && ensureOesCasProgram()) {
+            GLES20.glUseProgram(oesProgram)
+
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+
+            GLES20.glUniformMatrix4fv(oesTexMatrixLocation, 1, false, combinedMatrix, 0)
+            GLES20.glUniform2f(oesTexelSizeLocation, 1f / effectiveW.toFloat(), 1f / effectiveH.toFloat())
+            GLES20.glUniform1f(oesZoomLocation, zoom.coerceIn(1f, 5f))
+
+            GLES20.glEnableVertexAttribArray(oesInPosLocation)
+            GLES20.glVertexAttribPointer(oesInPosLocation, 2, GLES20.GL_FLOAT, false, 0, FULL_RECT_VERTEX_BUF)
+            GLES20.glEnableVertexAttribArray(oesInTcLocation)
+            GLES20.glVertexAttribPointer(oesInTcLocation, 2, GLES20.GL_FLOAT, false, 0, FULL_RECT_TEX_BUF)
+
+            GLES20.glViewport(crop.glX, crop.glY, crop.glWidth, crop.glHeight)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+            return
+        }
+
         delegate.drawOes(
             oesTextureId,
             combinedMatrix,
@@ -154,7 +189,55 @@ internal class ZoomableGlDrawer(
             runCatching { GLES20.glDeleteProgram(yuvProgram) }
             yuvProgram = 0
         }
+        if (oesProgram != 0) {
+            runCatching { GLES20.glDeleteProgram(oesProgram) }
+            oesProgram = 0
+        }
         delegate.release()
+    }
+
+    private fun ensureOesCasProgram(): Boolean {
+        if (oesProgram != 0) return true
+        return try {
+            val vert = compileShader(GLES20.GL_VERTEX_SHADER, YUV_VERTEX_SHADER)
+            val frag = compileShader(GLES20.GL_FRAGMENT_SHADER, OES_CAS_FRAGMENT_SHADER)
+            if (vert == 0 || frag == 0) {
+                if (vert != 0) GLES20.glDeleteShader(vert)
+                if (frag != 0) GLES20.glDeleteShader(frag)
+                customOesShaderFailed = true
+                return false
+            }
+
+            val prog = GLES20.glCreateProgram()
+            GLES20.glAttachShader(prog, vert)
+            GLES20.glAttachShader(prog, frag)
+            GLES20.glLinkProgram(prog)
+            GLES20.glDeleteShader(vert)
+            GLES20.glDeleteShader(frag)
+
+            val linkStatus = IntArray(1)
+            GLES20.glGetProgramiv(prog, GLES20.GL_LINK_STATUS, linkStatus, 0)
+            if (linkStatus[0] != GLES20.GL_TRUE) {
+                GLES20.glDeleteProgram(prog)
+                customOesShaderFailed = true
+                return false
+            }
+
+            GLES20.glUseProgram(prog)
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "oes_tex"), 0)
+
+            oesInPosLocation = GLES20.glGetAttribLocation(prog, "in_pos")
+            oesInTcLocation = GLES20.glGetAttribLocation(prog, "in_tc")
+            oesTexMatrixLocation = GLES20.glGetUniformLocation(prog, "texMatrix")
+            oesTexelSizeLocation = GLES20.glGetUniformLocation(prog, "u_texelSize")
+            oesZoomLocation = GLES20.glGetUniformLocation(prog, "u_zoom")
+
+            oesProgram = prog
+            true
+        } catch (_: Throwable) {
+            customOesShaderFailed = true
+            false
+        }
     }
 
     private fun ensureYuvCasProgram(): Boolean {
@@ -352,6 +435,68 @@ internal class ZoomableGlDrawer(
                     y + 2.01723 * u - 1.08563,
                     1.0
                 );
+            }
+        """
+
+        private const val OES_CAS_FRAGMENT_SHADER = """
+            #extension GL_OES_EGL_image_external : require
+            precision highp float;
+            varying highp vec2 tc;
+            uniform samplerExternalOES oes_tex;
+            uniform vec2 u_texelSize;
+            uniform float u_zoom;
+
+            vec3 sampleRgb(vec2 uv) {
+                return texture2D(oes_tex, clamp(uv, vec2(0.0), vec2(1.0))).rgb;
+            }
+
+            float luma(vec3 rgb) {
+                return dot(rgb, vec3(0.299, 0.587, 0.114));
+            }
+
+            void main() {
+                vec2 d = u_texelSize * 0.62;
+                vec3 c  = sampleRgb(tc);
+                vec3 n  = sampleRgb(tc + vec2(0.0, -d.y));
+                vec3 s  = sampleRgb(tc + vec2(0.0,  d.y));
+                vec3 w  = sampleRgb(tc + vec2(-d.x, 0.0));
+                vec3 e  = sampleRgb(tc + vec2( d.x, 0.0));
+                vec3 nw = sampleRgb(tc + vec2(-d.x, -d.y));
+                vec3 ne = sampleRgb(tc + vec2( d.x, -d.y));
+                vec3 sw = sampleRgb(tc + vec2(-d.x,  d.y));
+                vec3 se = sampleRgb(tc + vec2( d.x,  d.y));
+
+                float lc  = luma(c);
+                float ln  = luma(n);
+                float ls  = luma(s);
+                float lw  = luma(w);
+                float le  = luma(e);
+                float lnw = luma(nw);
+                float lne = luma(ne);
+                float lsw = luma(sw);
+                float lse = luma(se);
+
+                float mn = min(min(min(ln, ls), min(lw, le)), min(lc, min(min(lnw, lne), min(lsw, lse))));
+                float mx = max(max(max(ln, ls), max(lw, le)), max(lc, max(max(lnw, lne), max(lsw, lse))));
+                float span = mx - mn;
+
+                float avg = (2.0 * (ln + ls + lw + le) + (lnw + lne + lsw + lse)) / 12.0;
+
+                float zoomFactor = clamp((u_zoom - 1.0) / 3.0, 0.0, 1.0);
+                float edgeMask   = smoothstep(0.02, 0.10, span);
+                float casStrength = mix(0.42, 0.90, zoomFactor) * edgeMask;
+                float yCas = clamp(lc + (lc - avg) * casStrength, mn, mx);
+
+                float t = clamp((yCas - mn) / max(span, 1e-4), 0.0, 1.0);
+                float edgeLow = mix(0.06, 0.24, zoomFactor);
+                float sCurve = smoothstep(edgeLow, 1.0 - edgeLow, t);
+                float yEdge = mix(mn, mx, sCurve);
+                float yFinal = mix(yCas, yEdge, zoomFactor * edgeMask * 0.72);
+
+                vec3 mnRgb = min(min(min(min(n, s), min(w, e)), c), min(min(nw, ne), min(sw, se)));
+                vec3 mxRgb = max(max(max(max(n, s), max(w, e)), c), max(max(nw, ne), max(sw, se)));
+                vec3 sharpened = clamp(c + vec3(yFinal - lc), mnRgb, mxRgb);
+                gl_FragColor = vec4(sharpened, 1.0);
             }
         """
     }

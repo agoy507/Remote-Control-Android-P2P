@@ -3,9 +3,11 @@
 # Cloudflare Tunnel: remote.agoy507.my.id → tunnel → 127.0.0.1:18081
 
 :18081 {
-    # Health check endpoint — jawab 200 OK
+    # Health check endpoint - teruskan ke signaling (JSON)
+    # Dipertahankan dari v3 (fix 2026-11-19): /health mengembalikan JSON signaling,
+    # bukan "OK" statis seperti di zip baru — klien MDRemote & monitoring bergantung pada JSON.
     handle /health {
-        respond "OK" 200
+        reverse_proxy signaling:8080
     }
 
     # Antigravity Mobile Remote Relay — proxy HTTP & WebSocket ke container signaling internal

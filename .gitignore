@@ -25,4 +25,5 @@ obj/
 *.suo
 node_modules/
 MDremote-PC.zip
+*.bak-*
 

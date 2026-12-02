@@ -100,7 +100,7 @@ object HostDisplayHelper {
     ): Pair<Int, Int> {
         val maxShort = minOf(preset.maxWidth, preset.maxHeight)
         val maxLong = when (preset) {
-            StreamQualityPreset.SHARP_HD -> 1920
+            StreamQualityPreset.SHARP_HD -> 2400
             StreamQualityPreset.ULTRA_LOW_LATENCY,
             StreamQualityPreset.BALANCED -> 1600
             StreamQualityPreset.DATA_SAVER -> 1280

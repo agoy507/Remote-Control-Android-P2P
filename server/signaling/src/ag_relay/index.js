@@ -79,6 +79,88 @@ export function createAntigravityRelay(config = {}) {
     lockoutMs: pairLockoutMs,
   });
 
+  // --- PIN-following token routing -------------------------------------
+  // token -> { bridgeId, expiresAt }. Tokens are bridge-issued JWTs; the
+  // relay never logs their values, it only uses them as map keys. The map
+  // lives in memory only: a relay restart forgets it and the phone must
+  // pair again.
+  const MAX_TOKEN_TTL_MS = 30 * 24 * 3600 * 1000;
+  const tokenBridges = new Map();
+
+  function pruneTokenBridges(now = Date.now()) {
+    for (const [token, entry] of tokenBridges) {
+      if (entry.expiresAt <= now) tokenBridges.delete(token);
+    }
+  }
+
+  function rememberTokenBridge(token, bridgeId, expiresInSec) {
+    if (typeof token !== 'string' || !token || !isValidBridgeId(bridgeId)) return;
+    const ttlMs =
+      Number.isFinite(expiresInSec) && expiresInSec > 0
+        ? Math.min(expiresInSec * 1000, MAX_TOKEN_TTL_MS)
+        : MAX_TOKEN_TTL_MS;
+    tokenBridges.set(token, { bridgeId, expiresAt: Date.now() + ttlMs });
+    if (tokenBridges.size > 5000) pruneTokenBridges();
+  }
+
+  // Returns the bridge a token belongs to, or null. An entry for an offline
+  // bridge still resolves: the caller then reports that bridge as offline
+  // instead of silently sending the request to a different machine.
+  function resolveBridgeForToken(token) {
+    if (typeof token !== 'string' || !token) return null;
+    const entry = tokenBridges.get(token);
+    if (!entry) return null;
+    if (entry.expiresAt <= Date.now()) {
+      tokenBridges.delete(token);
+      return null;
+    }
+    return entry.bridgeId;
+  }
+
+  function extractPairToken(bridgedBody) {
+    try {
+      const text = Buffer.isBuffer(bridgedBody)
+        ? bridgedBody.toString('utf8')
+        : String(bridgedBody || '');
+      const parsed = JSON.parse(text);
+      const token = parsed?.data?.token;
+      if (typeof token !== 'string' || !token) return null;
+      return { token, expiresIn: Number(parsed?.data?.expires_in) };
+    } catch {
+      return null;
+    }
+  }
+
+  // Tries the pair request against bridges in order, returning the first
+  // non-auth response (or the first 200). Auth rejections (401/403) fall
+  // through to the next candidate so the PIN itself picks the bridge.
+  async function forwardPairRequest(candidates, forwardArgs) {
+    let lastResult = null;
+    let lastError = null;
+    for (const candidateId of candidates) {
+      try {
+        const bridged = await manager.forwardHttpRequest(candidateId, forwardArgs);
+        if (bridged.statusCode === 200) {
+          return { bridged, bridgeId: candidateId };
+        }
+        if (bridged.statusCode === 401 || bridged.statusCode === 403) {
+          lastResult = bridged;
+          continue;
+        }
+        return { bridged, bridgeId: candidateId };
+      } catch (err) {
+        if (err instanceof BridgeOfflineError || err instanceof TunnelTimeoutError) {
+          lastError = err;
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (lastResult) return { bridged: lastResult, bridgeId: null };
+    if (lastError) throw lastError;
+    throw new BridgeOfflineError();
+  }
+
   const tunnelWss = new WebSocketServer({
     noServer: true,
     maxPayload: Math.ceil(maxBodyBytes * 1.5) + 1024 * 1024,
@@ -112,6 +194,7 @@ export function createAntigravityRelay(config = {}) {
     return {
       enabled: Boolean(bridgeSecret),
       bridgesOnline: manager.listBridges().length,
+      pairedTokens: tokenBridges.size,
     };
   }
 
@@ -154,7 +237,7 @@ export function createAntigravityRelay(config = {}) {
     limit: maxBodyBytes,
   });
 
-  async function proxyHttpRequest(req, res, bridgeId, subPath) {
+  async function proxyHttpRequest(req, res, routeBridgeId, subPath, isDefaultRoute = false) {
     if (!bridgeSecret) {
       res.status(503).json({
         detail: 'Antigravity relay is disabled (AG_BRIDGE_SECRET not configured)',
@@ -162,7 +245,7 @@ export function createAntigravityRelay(config = {}) {
       return;
     }
 
-    if (!isValidBridgeId(bridgeId)) {
+    if (!isValidBridgeId(routeBridgeId)) {
       res.status(400).json({ detail: 'Invalid bridge ID' });
       return;
     }
@@ -203,15 +286,58 @@ export function createAntigravityRelay(config = {}) {
     const query = getRawQueryString(req);
     const forwardHeaders = sanitizeForwardHeaders(req.headers);
 
+    // Pick the target bridge. Explicit /b/:id routes always use that bridge.
+    // On the default route, a known pair token sticks to the bridge that
+    // issued it; pair requests fan out so the PIN picks the bridge.
+    let targetBridgeId = routeBridgeId;
+    if (isDefaultRoute && !isPairEndpoint) {
+      const mapped = resolveBridgeForToken(
+        extractBearerToken(req.headers.authorization),
+      );
+      if (mapped) targetBridgeId = mapped;
+    }
+
     try {
-      const bridged = await manager.forwardHttpRequest(bridgeId, {
-        method,
-        path: apiPath,
-        query,
-        headers: forwardHeaders,
-        bodyBuffer,
-        timeoutMs: httpTimeoutMs,
-      });
+      let bridged;
+      if (isPairEndpoint && isDefaultRoute) {
+        const candidates = [
+          routeBridgeId,
+          ...manager
+            .listBridges()
+            .map((b) => b.bridgeId)
+            .filter((id) => id !== routeBridgeId),
+        ];
+        const paired = await forwardPairRequest(candidates, {
+          method,
+          path: apiPath,
+          query,
+          headers: forwardHeaders,
+          bodyBuffer,
+          timeoutMs: httpTimeoutMs,
+        });
+        bridged = paired.bridged;
+        if (bridged.statusCode === 200 && paired.bridgeId) {
+          const issued = extractPairToken(bridged.body);
+          if (issued) {
+            rememberTokenBridge(issued.token, paired.bridgeId, issued.expiresIn);
+          }
+        }
+      } else {
+        bridged = await manager.forwardHttpRequest(targetBridgeId, {
+          method,
+          path: apiPath,
+          query,
+          headers: forwardHeaders,
+          bodyBuffer,
+          timeoutMs: httpTimeoutMs,
+        });
+        if (isPairEndpoint && bridged.statusCode === 200) {
+          const issued = extractPairToken(bridged.body);
+          if (issued) {
+            rememberTokenBridge(issued.token, targetBridgeId, issued.expiresIn);
+          }
+        }
+      }
 
       if (isPairEndpoint) {
         if (bridged.statusCode === 200) {
@@ -256,7 +382,7 @@ export function createAntigravityRelay(config = {}) {
     '/api/v1/*',
     rawBodyParser,
     handlePayloadTooLarge,
-    (req, res) => proxyHttpRequest(req, res, defaultBridgeId, req.params[0]),
+    (req, res) => proxyHttpRequest(req, res, defaultBridgeId, req.params[0], true),
   );
 
   function handleTunnelUpgrade(req, socket, head) {
@@ -304,13 +430,18 @@ export function createAntigravityRelay(config = {}) {
       return;
     }
 
-    const bridgeId = bridgeIdOverride || defaultBridgeId;
+    const reqUrl = new URL(req.url || '/ag/ws/events', 'http://localhost');
+    const token = reqUrl.searchParams.get('token') || '';
+
+    // Explicit /b/:id wins; otherwise a known pair token sticks to the bridge
+    // that issued it; otherwise the default bridge.
+    const bridgeId =
+      bridgeIdOverride || resolveBridgeForToken(token) || defaultBridgeId;
     if (!isValidBridgeId(bridgeId)) {
       rejectHttpUpgrade(socket, 400, 'Bad Request', 'Invalid bridge ID');
       return;
     }
 
-    const reqUrl = new URL(req.url || '/ag/ws/events', 'http://localhost');
     if (relayKey) {
       const providedKey =
         String(req.headers['x-relay-key'] || '') ||
@@ -321,7 +452,6 @@ export function createAntigravityRelay(config = {}) {
       }
     }
 
-    const token = reqUrl.searchParams.get('token') || '';
     if (!token.trim()) {
       rejectHttpUpgrade(socket, 401, 'Unauthorized', 'Missing token');
       return;
@@ -361,6 +491,7 @@ export function createAntigravityRelay(config = {}) {
 
   function heartbeatSweep() {
     manager.heartbeatSweep();
+    pruneTokenBridges();
   }
 
   function shutdown() {
